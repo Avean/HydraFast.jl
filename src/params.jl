@@ -33,6 +33,7 @@ Derivative `κ'(ψ) = −β·κ1·exp(−βψ)` (always negative).
 const _INTEGRATORS = (:euler, :heun, :trbdf2)
 const _VOLUMES = (:penalty, :constraint)
 const _VOLUME_FORMULAS = (:signed, :legacy_abs)
+const _SHAPES = (:free, :sphere)
 const _SOURCES = (:legacy, :density)
 const _NEWTONS = (:full, :chord)
 const _ELEMENTS = (:ad, :analytic)
@@ -56,6 +57,11 @@ Model choices (M6; defaults = legacy)
   with a Lagrange multiplier.
 - `volume_formula = :signed` — signed volume Σ det(x1,x2,x3)/6 with oriented triangles;
   `:legacy_abs` uses the reference formula Σ|det|/6 (identical for star-shaped surfaces).
+- `shape = :free` — `:sphere` keeps the shape a sphere centred at the origin: every node stays
+  on `|x| = R`, and the equilibrium minimises the same energy over the radius `R` and the node
+  positions on the sphere (with `volume = :constraint`, `R` follows from `V = V0`). Positions
+  not on such a sphere are first projected onto `|x| = mean |xᵢ|`. Always full Newton steps
+  (`newton` is ignored). Not in the reference.
 
 Equilibrium solver
 - `newton = :full` — `:full` (refactor every iteration) or `:chord` (modified Newton,
@@ -81,6 +87,7 @@ Base.@kwdef struct Options
     source::Symbol = :legacy
     volume::Symbol = :penalty
     volume_formula::Symbol = :signed
+    shape::Symbol = :free
     newton::Symbol = :full
     chord_max::Int = 8
     chord_rate::Float64 = 0.5
@@ -90,19 +97,21 @@ Base.@kwdef struct Options
     threads::Int = 1
     verbose::Bool = false
     function Options(integrator, adaptive, rtol, atol, dtmax, dtmin, clamp, source, volume,
-                     volume_formula, newton, chord_max, chord_rate, gtol, maxit, elements,
+                     volume_formula, shape, newton, chord_max, chord_rate, gtol, maxit, elements,
                      threads, verbose)
         _check(integrator, _INTEGRATORS, :integrator)
         _check(source, _SOURCES, :source)
         _check(volume, _VOLUMES, :volume)
         _check(volume_formula, _VOLUME_FORMULAS, :volume_formula)
+        _check(shape, _SHAPES, :shape)
         _check(newton, _NEWTONS, :newton)
         _check(elements, _ELEMENTS, :elements)
         threads >= 0 || throw(ArgumentError("threads must be ≥ 0"))
         adaptive && integrator != :trbdf2 &&
             throw(ArgumentError("adaptive Δt is only available with integrator = :trbdf2"))
         new(integrator, adaptive, rtol, atol, dtmax, dtmin, clamp, source, volume,
-            volume_formula, newton, chord_max, chord_rate, gtol, maxit, elements, threads, verbose)
+            volume_formula, shape, newton, chord_max, chord_rate, gtol, maxit, elements, threads,
+            verbose)
     end
 end
 

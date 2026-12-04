@@ -78,6 +78,21 @@ const _LSS = SparseArrays.LibSuiteSparse
 # Safety factor on the estimated negative curvature of the rigid modes.
 const _SHIFT_RIGID = 1.5
 
+# Work arrays of the solve with the spherical shape constraint (`src/sphere.jl`), created on the
+# first such solve.
+struct _SphereWork
+    F::Vector{SMatrix{3,3,Float64,9}}   # projector onto the free tangent directions of each node
+    u::Vector{Float64}                  # unit vectors uᵢ = xᵢ/R, stacked (3N)
+    Su::Vector{Float64}                 # S·u
+    b::Vector{Float64}                  # border column of the radius
+    a::Vector{Float64}                  # border column of the volume (F·∇V)
+    r::Vector{Float64}                  # right-hand side −F·g
+    y::Vector{Float64}                  # K⁻¹ r
+    y1::Vector{Float64}                 # K⁻¹ b
+    y2::Vector{Float64}                 # K⁻¹ a
+    d::Vector{Float64}                  # tangential step
+end
+
 """
     EquilibriumSolver
 
@@ -112,6 +127,7 @@ mutable struct EquilibriumSolver{A<:Assembler,F}
     Yh::Base.RefValue{Ptr{_LSS.cholmod_dense}}      # workspace
     Eh::Base.RefValue{Ptr{_LSS.cholmod_dense}}      # workspace
     fast::Bool             # in-place factorisation and solves available (checked at construction)
+    sphere::Union{Nothing,_SphereWork}   # work arrays of `shape = :sphere` (created on first use)
 end
 
 EquilibriumSolver(mesh::Mesh, opts::Options) =
@@ -146,7 +162,7 @@ function EquilibriumSolver(asm::Assembler; ordering::Symbol=:auto)
     project = asm.vformula isa SignedVolume
     s = EquilibriumSolver(asm, F, 0.0, false, 0, z(), z(), z(), z(), z(), z(), z(), 1.0,
                           zeros(n, 6), zeros(n, 6), zeros(6, 6), NaN, 0, project,
-                          Acm, Bcm, nullh(), nullh(), nullh(), false)
+                          Acm, Bcm, nullh(), nullh(), nullh(), false, nothing)
     finalizer(_free_cholmod_work!, s)
     s.fast = _check_cholmod_work(s)
     return s
@@ -376,6 +392,10 @@ chord Newton (see `src/solver.jl`); the assembly uses the threads `state` was cr
 With `opts.volume = :constraint`: minimise `Σ G_k(W_k)` subject to `V(x) = V0` (Lagrange
 multiplier, bordered Newton system); converged when ‖∇ΣG − p∇V‖∞ < `opts.gtol` and
 |V − V0| ≤ `opts.gtol`·max(1, |V0|). The multiplier (pressure) is stored in `state.p`.
+
+With `opts.shape = :sphere`: minimise over the configurations `xᵢ = R·uᵢ`, `|uᵢ| = 1` (see
+`src/sphere.jl`); converged when the tangential components of the gradient and the mean radial
+force `(∂E/∂R)/N` are below `opts.gtol` (and |V − V0| as above with `volume = :constraint`).
 """
 function solve_equilibrium!(st::SimState, ψ::AbstractVector{<:Real}, V0::Real; opts::Options=st.opts)
     @inbounds for k in eachindex(ψ)
@@ -391,7 +411,9 @@ function solve_equilibrium!(st::SimState, fm::FaceModel, V0::Real; opts::Options
         s.factor_valid = false
     end
     s.V0_last = V0f
-    if opts.volume === :constraint
+    if opts.shape === :sphere
+        return _solve_sphere!(st, fm, V0f, opts)
+    elseif opts.volume === :constraint
         return _solve_constraint!(st, fm, V0f, opts)
     elseif opts.newton === :chord
         return _chord_penalty!(st, fm, V0f, opts)
