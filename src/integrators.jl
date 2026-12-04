@@ -322,3 +322,155 @@ function step_trbdf2!(st::SimState, Δt::Float64, sched::VolumeSchedule, ws::Int
     _finish_fixed!(st, Δt, sched)
     return _stepstats(acc, Δt, t0; clamp_active=active)
 end
+
+# max_k |err_k| / (atol + rtol·max(|ψⁿ_k|, |ψⁿ⁺¹_k|))
+function _trbdf2_error(st::SimState, ws::IntegratorWork, Δt::Float64)
+    rtol = st.opts.rtol
+    atol = st.opts.atol
+    ψ = st.ψ
+    ψ0 = ws.ψ0
+    f0 = ws.f0
+    fγ = ws.fγ
+    f1 = ws.f1
+    e = 0.0
+    @inbounds for k in eachindex(ψ)
+        err = Δt * (_TRB_E1 * f0[k] + _TRB_E2 * fγ[k] + _TRB_E3 * f1[k])
+        e = max(e, abs(err) / (atol + rtol * max(abs(ψ0[k]), abs(ψ[k]))))
+    end
+    return e
+end
+
+# V0 counts as having reached V0thresh within this round-off allowance.
+_reset_level(s::VolumeSchedule) = s.V0thresh - 1e-12 * max(1.0, abs(s.V0thresh))
+
+# Truncate the step `h` to the distance `rem` to the next stop: land exactly on the stop if
+# h ≥ 0.99·rem (stretching by at most 1 %), halve the distance if 0.5·rem < h < 0.99·rem
+# (avoids a sliver step), else keep h. Returns (h, lands_on_stop).
+function _truncate_step(h::Float64, rem::Float64)
+    h >= 0.99 * rem && return rem, true
+    h > 0.5 * rem && return 0.5 * rem, false
+    return h, false
+end
+
+"""
+    adaptive_step!(state, Δt, sched::VolumeSchedule; tstop=Inf, ws=IntegratorWork(state),
+                   reequilibrate=true, stage_V0=:start) -> (stats::StepStats, Δt_next)
+
+One accepted adaptive TR-BDF2 step (needs `opts.integrator = :trbdf2`), trying step size `Δt`
+first (bounded by `opts.dtmax`). Returns the statistics of the step (`stats.dt` is the step
+actually taken; the counters include rejected attempts, `stats.rejected` counts them) and the
+proposed size of the next step.
+
+Error control (Hosea & Shampine 1996): TR-BDF2 is the ESDIRK with `c = (0, γ, 1)`,
+`b = (w, w, d)`, `d = γ/2`, `w = √2/4`; the embedded third-order companion
+`b̂ = ((1−w)/3, (3w+1)/3, d/3)` gives the local error estimate
+`err = Δt·Σ (b_i − b̂_i)·F_i` from `F(ψⁿ, xⁿ)`, `F(ψ^γ, x^γ)`, `F(ψⁿ⁺¹, xⁿ⁺¹)` (no extra
+solves). The step is accepted if `max_k |err_k|/(atol + rtol·max(|ψⁿ_k|, |ψⁿ⁺¹_k|)) ≤ 1`;
+otherwise `x` and `ψ` are restored and the step is retried with a smaller `Δt`. The next step
+size is `Δt·min(5, max(0.2, 0.9·err^(−1/3)))` (no growth right after a rejection), at most
+`dtmax`. An error is thrown if the error control needs `Δt < dtmin` (the state is then restored
+to the start of the step).
+
+Stops: the step is truncated so that it ends exactly at `tstop` (`state.t` is then set to
+`tstop`) or at the next V0 reset (see below), whichever comes first. To avoid sliver steps, a
+step of at least 99 % of the distance to the stop is stretched onto it, and a step between 50 %
+and 99 % of the distance is shortened to half the distance.
+
+Target volume — continuous-time sawtooth (differs from the discrete reference rule
+`V0 > V0thresh ? V0rest : V0 + Δt·V0grad` of the fixed-step runs, see [`next_V0`](@ref)):
+V0 grows linearly in time, `V0(t) = V0rest + V0grad·(t − t_reset)`, and with `V0grad > 0` it
+is reset to `V0rest` exactly when it reaches `V0thresh`: the step is truncated to end at
+`t + (V0thresh − V0(t))/V0grad`, and after that step `state.V0 = V0rest`. So V0 takes values
+in `[V0rest, V0thresh)`. If `V0 ≥ V0thresh` at the start of a step (e.g. set by hand), V0 is
+reset to `V0rest` before the step. With `V0grad ≤ 0` there are no resets. `state.V0` is
+`V0(t)` at the end of the step (the start value of the next one); `state.V0_solved` is the
+value used in the last stage. The stages use (`stage_V0`):
+- `:start` (default): `V0(t)` at the start of the step for both stages (as the reference, where
+  step `t` solves with `V0vec[t]`); `state.V0_solved = V0(t)`. Then `xⁿ` lags V0 by one step,
+  which makes this variant first order in the V0 forcing.
+- `:stage`: `V0(t + γΔt)` in stage 1 and `V0(t + Δt)` in stage 2 (`state.V0_solved = V0(t + Δt)`),
+  so every step ends with `x = x*(ψ, V0(t))`; second order also with `V0grad ≠ 0`.
+
+After a reset, `x` is still the equilibrium for the old V0, so `F(ψⁿ, xⁿ)` would see the
+pre-reset shape. With `reequilibrate = true` (default) the step that follows a reset (detected
+as `V0grad > 0` and `state.V0 < state.V0_solved`) first re-solves the equilibrium for `ψⁿ` and
+the new V0 (one extra solve, counted in `stats`), so the integration restarts from a
+consistent state.
+"""
+function adaptive_step!(st::SimState, Δt::Real, sched::VolumeSchedule; tstop::Real=Inf,
+                        ws::IntegratorWork=IntegratorWork(st), reequilibrate::Bool=true,
+                        stage_V0::Symbol=:start)
+    opts = st.opts
+    opts.integrator === :trbdf2 ||
+        throw(ArgumentError("adaptive_step! needs integrator = :trbdf2 (got :$(opts.integrator))"))
+    stage_V0 in (:start, :stage) || throw(ArgumentError("stage_V0 must be :start or :stage"))
+    Δt > 0 || throw(ArgumentError("Δt must be positive, got $Δt"))
+    tstop > st.t || throw(ArgumentError("tstop = $tstop must be later than state.t = $(st.t)"))
+    grad = sched.V0grad
+    grad > 0 && !(sched.V0thresh > sched.V0rest) &&
+        throw(ArgumentError("adaptive runs with V0grad > 0 need V0thresh > V0rest"))
+    t0 = time_ns()
+    acc = _StepAcc()
+    if grad > 0 && st.V0 >= _reset_level(sched)
+        st.V0 = sched.V0rest                       # already at/above the threshold: reset now
+    end
+    if reequilibrate && grad > 0 && st.V0 < st.V0_solved
+        _add!(acc, solve_equilibrium!(st, st.ψ, st.V0))   # consistent restart after a reset
+        st.V0_solved = st.V0
+    end
+    V0 = st.V0
+    τ = grad > 0 ? (sched.V0thresh - V0) / grad : Inf   # time until V0 reaches V0thresh
+    tstop = Float64(tstop)
+    rem = min(tstop - st.t, τ)
+    copyto!(ws.x0, st.x)
+    h = min(Float64(Δt), opts.dtmax)
+    rejected = 0
+    hctl = h
+    hit = false
+    err = 0.0
+    active = false
+    while true
+        hctl = h                                   # step proposed by the controller
+        h, hit = _truncate_step(hctl, rem)
+        if stage_V0 === :start
+            V0γ = V01 = V0
+        else
+            V0γ = V0 + TRBDF2_γ * h * grad
+            V01 = V0 + h * grad
+        end
+        active = _trbdf2_attempt!(st, h, V0γ, V01, ws, acc, true)
+        err = _trbdf2_error(st, ws, h)
+        err <= 1 && break
+        copyto!(st.x, ws.x0)                       # reject: restore and shrink
+        copyto!(st.ψ, ws.ψ0)
+        rejected += 1
+        h *= isfinite(err) ? max(_FAC_MIN, _FAC_SAFETY * err^(-1 / 3)) : _FAC_MIN
+        h < opts.dtmin && error(@sprintf("adaptive TR-BDF2: Δt = %.3e < dtmin = %.3e at t = %.6g (error norm %.3g)",
+                                         h, opts.dtmin, st.t, err))
+    end
+    # land exactly on the stop; a reset within round-off of tstop counts as a reset at tstop
+    reset = false
+    if hit
+        tr = st.t + τ
+        tol = 1e-12 * max(1.0, abs(tstop))
+        if tr < tstop - tol
+            st.t = tr
+            reset = true
+        else
+            st.t = tstop
+            reset = tr <= tstop + tol
+        end
+    else
+        st.t += h
+    end
+    st.step += 1
+    V0new = V0 + h * grad
+    st.V0_solved = stage_V0 === :start ? V0 : V0new
+    st.V0 = reset || (grad > 0 && V0new >= _reset_level(sched)) ? sched.V0rest : V0new
+    fac = err > 0 ? min(_FAC_MAX, max(_FAC_MIN, _FAC_SAFETY * err^(-1 / 3))) : _FAC_MAX
+    rejected > 0 && (fac = min(fac, 1.0))
+    hnext = h * fac
+    h < hctl && (hnext = max(hnext, hctl))         # truncated step: keep the controller's size
+    hnext = min(hnext, opts.dtmax)
+    return _stepstats(acc, h, t0; rejected=rejected, clamp_active=active), hnext
+end
