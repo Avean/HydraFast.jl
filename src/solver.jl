@@ -72,6 +72,9 @@ struct NewtonConvergenceError <: Exception
 end
 Base.showerror(io::IO, e::NewtonConvergenceError) = print(io, "NewtonConvergenceError: ", e.msg)
 
+const _CM = SparseArrays.CHOLMOD
+const _LSS = SparseArrays.LibSuiteSparse
+
 # Safety factor on the estimated negative curvature of the rigid modes.
 const _SHIFT_RIGID = 1.5
 
@@ -101,6 +104,14 @@ mutable struct EquilibriumSolver{A<:Assembler,F}
     R6::Matrix{Float64}    # QᵀSQ (6 × 6)
     V0_last::Float64       # V0 of the previous solve (detects sawtooth resets)
     nfact::Int             # numeric factorisations since construction (diagnostics)
+    project::Bool          # project chord/constraint right-hand sides off the rigid motions
+    # allocation-free CHOLMOD calls (see `_check_cholmod_work`)
+    Acm::_CM.Sparse{Float64,Int}                    # CHOLMOD copy of S (values refreshed)
+    Bcm::_CM.Dense{Float64}                         # right-hand side of cholmod_l_solve2
+    Xh::Base.RefValue{Ptr{_LSS.cholmod_dense}}      # solution, reused by cholmod_l_solve2
+    Yh::Base.RefValue{Ptr{_LSS.cholmod_dense}}      # workspace
+    Eh::Base.RefValue{Ptr{_LSS.cholmod_dense}}      # workspace
+    fast::Bool             # in-place factorisation and solves available (checked at construction)
 end
 
 EquilibriumSolver(mesh::Mesh, opts::Options) =
@@ -125,10 +136,107 @@ function EquilibriumSolver(asm::Assembler; ordering::Symbol=:auto)
         end
     end
     F = _analyse(S, ordering)
+    Acm = _CM.Sparse(Symmetric(S))                    # same column/row layout as S (stype = 1)
+    Bcm = _CM.Dense(zeros(n))
     fill!(S.nzval, 0.0)
     z() = zeros(n)
-    return EquilibriumSolver(asm, F, 0.0, false, 0, z(), z(), z(), z(), z(), z(), z(), 1.0,
-                             zeros(n, 6), zeros(n, 6), zeros(6, 6), NaN, 0)
+    nullh() = Ref{Ptr{_LSS.cholmod_dense}}(C_NULL)
+    # The rigid motions leave Σ G_k(W_k) and the signed volume invariant; the reference
+    # formula Σ|det|/6 is not translation invariant once a triangle has det < 0.
+    project = asm.vformula isa SignedVolume
+    s = EquilibriumSolver(asm, F, 0.0, false, 0, z(), z(), z(), z(), z(), z(), z(), 1.0,
+                          zeros(n, 6), zeros(n, 6), zeros(6, 6), NaN, 0, project,
+                          Acm, Bcm, nullh(), nullh(), nullh(), false)
+    finalizer(_free_cholmod_work!, s)
+    s.fast = _check_cholmod_work(s)
+    return s
+end
+
+# ---------------------------------------------------------------------------------------------
+# Allocation-free CHOLMOD calls (TASK.md M4: keep the solver free of GC pressure)
+# ---------------------------------------------------------------------------------------------
+# `cholesky!(F, Symmetric(S))` converts S into a new CHOLMOD matrix at every call (10 MB at
+# 10 242 nodes, on top of ≈ 12 MB of CHOLMOD workspace), and `F \ b` allocates four vectors
+# per solve; at 10 242 nodes full Newton allocated ≈ 49 MB per time step, and the GC pauses
+# made the GUI stutter. The solver keeps one CHOLMOD copy of S (`Acm`, same layout) whose values
+# are refreshed before each factorisation, and solves with `cholmod_l_solve2`, which reuses its
+# solution and workspace arrays (`Xh`, `Yh`, `Eh`, freed by the finalizer). Both rely on
+# SparseArrays internals: the constructor checks them on the factorisation of the SPD
+# placeholder and otherwise falls back to the allocating calls (`fast = false`).
+
+function _check_cholmod_work(s::EquilibriumSolver)
+    Int === Int64 || return false
+    try
+        S = s.asm.S
+        n = size(S, 1)
+        a = unsafe_load(pointer(s.Acm))
+        (a.nrow == n && a.ncol == n && a.nzmax >= nnz(S) && a.stype == 1 && a.packed != 0 &&
+         a.sorted != 0) || return false
+        GC.@preserve s S begin
+            p = Ptr{Int64}(a.p)
+            i = Ptr{Int64}(a.i)
+            for j in 1:(n+1)
+                unsafe_load(p, j) + 1 == S.colptr[j] || return false
+            end
+            for k in 1:nnz(S)
+                unsafe_load(i, k) + 1 == S.rowval[k] || return false
+            end
+        end
+        b = collect(range(1.0, 2.0; length=n))
+        ref = s.F \ b
+        out = zeros(n)
+        _solve_fast!(out, s, b) || return false
+        return maximum(abs, out - ref) <= 1e-12 * maximum(abs, ref)
+    catch err
+        err isa InterruptException && rethrow()
+        return false
+    end
+end
+
+function _free_cholmod_work!(s::EquilibriumSolver)
+    for h in (s.Xh, s.Yh, s.Eh)
+        if h[] != C_NULL
+            _LSS.cholmod_l_free_dense(h, _CM.getcommon(Int64))
+            h[] = C_NULL
+        end
+    end
+    return nothing
+end
+
+# out ← F⁻¹ b with cholmod_l_solve2 (no allocation after the first call). Returns success.
+function _solve_fast!(out::Vector{Float64}, s::EquilibriumSolver, b::Vector{Float64})
+    n = length(b)
+    GC.@preserve s b out begin
+        Bp = pointer(s.Bcm)
+        unsafe_copyto!(Ptr{Float64}(unsafe_load(Bp).x), pointer(b), n)
+        ok = _LSS.cholmod_l_solve2(_LSS.CHOLMOD_A, pointer(s.F), Bp, C_NULL, s.Xh, C_NULL,
+                                   s.Yh, s.Eh, _CM.getcommon(Int64))
+        ok == 1 || return false
+        X = unsafe_load(s.Xh[])
+        (X.nrow == n && X.ncol == 1) || return false
+        unsafe_copyto!(pointer(out), Ptr{Float64}(X.x), n)
+    end
+    return true
+end
+
+# out ← F⁻¹ b (F: the current factorisation of the solver).
+function _solve!(out::Vector{Float64}, s::EquilibriumSolver, b::Vector{Float64})
+    s.fast && _solve_fast!(out, s, b) && return out
+    copyto!(out, s.F \ b)
+    return out
+end
+
+# Numeric factorisation F ← chol(S + μI), reusing the symbolic analysis.
+function _cholesky!(s::EquilibriumSolver, μ::Float64)
+    S = s.asm.S
+    if s.fast
+        GC.@preserve s S unsafe_copyto!(Ptr{Float64}(unsafe_load(pointer(s.Acm)).x),
+                                        pointer(S.nzval), nnz(S))
+        cholesky!(s.F, s.Acm; shift=μ, check=false)
+    else
+        cholesky!(s.F, Symmetric(S); shift=μ, check=false)
+    end
+    return s.F
 end
 
 # Symbolic analysis (and a numeric factorisation of the SPD placeholder values in S) with the
@@ -306,7 +414,7 @@ function _factorize!(s::EquilibriumSolver, η::Float64, x::Vector{Float64}, stat
     λR = _rigid_curvature!(s)
     μ = max(s.μ / 100, 1e-10 * scale, -_SHIFT_RIGID * λR)
     while true
-        cholesky!(s.F, Symmetric(S); shift=μ, check=false)
+        _cholesky!(s, μ)
         stats.factorizations += 1
         s.nfact += 1
         issuccess(s.F) && break
@@ -318,7 +426,7 @@ function _factorize!(s::EquilibriumSolver, η::Float64, x::Vector{Float64}, stat
     stats.shift = μ
     t1 = time_ns()
     copyto!(s.gVf, s.asm.gV)
-    copyto!(s.FgV, s.F \ s.gVf)
+    _solve!(s.FgV, s, s.gVf)
     stats.solves += 1
     stats.t_solve += (time_ns() - t1) * 1e-9
     s.smden = 1 + η * dot(s.gVf, s.FgV)
@@ -472,7 +580,7 @@ function _newton_penalty!(st::SimState, fm::FaceModel, V0::Float64, opts::Option
         _factorize!(s, η, x, stats)
         t1 = time_ns()
         @. s.rhs = -g
-        u = s.F \ s.rhs
+        u = _solve!(s.u, s, s.rhs)
         stats.solves += 1
         stats.t_solve += (time_ns() - t1) * 1e-9
         γ = η * dot(s.gVf, u) / s.smden
@@ -516,8 +624,8 @@ function _chord_direction!(s::EquilibriumSolver, η::Float64, stats::SolveStats)
     t0 = time_ns()
     rhs = s.rhs
     @. rhs = -s.g
-    _project_rigid!(rhs, s.Q)
-    u = s.F \ rhs
+    s.project && _project_rigid!(rhs, s.Q)
+    u = _solve!(s.u, s, rhs)
     stats.solves += 1
     γ = η * dot(s.gVf, u) / s.smden
     @. s.dx = u - γ * s.FgV
@@ -700,8 +808,8 @@ function _constraint_direction!(s::EquilibriumSolver, η::Float64, h::Float64, s
     t0 = time_ns()
     rhs = s.rhs
     @. rhs = -s.g - (η * h) * s.gVf
-    _project_rigid!(rhs, s.Q)
-    u0 = s.F \ rhs
+    s.project && _project_rigid!(rhs, s.Q)
+    u0 = _solve!(s.u, s, rhs)
     stats.solves += 1
     γ = η * dot(s.gVf, u0) / s.smden
     u = s.u
