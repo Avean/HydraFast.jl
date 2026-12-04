@@ -13,7 +13,7 @@
 # Everything that touches the `SimState` (stepping, volume, snapshot copies) happens inside the
 # solver task, so after `start_live` the caller must not use `runner.state` until the task ended.
 
-const LIVE_COMMANDS = (:pause, :resume, :toggle, :step, :speed, :rtf, :stop)
+const LIVE_COMMANDS = (:pause, :resume, :toggle, :step, :speed, :rtf, :volume, :params, :stop)
 
 """
     LiveRunner
@@ -25,13 +25,14 @@ history, see [`live_history`](@ref)) and control it with [`send_command!`](@ref)
 Read-only status (all atomic, safe to read from any thread): [`live_status`](@ref)
 (`:starting`, `:running`, `:paused`, `:finished`, `:stopped`, `:failed`), [`live_error`](@ref),
 `runner.steps` (steps done by this runner), `runner.published` (number of published snapshots),
-`runner.paused`, `runner.steps_per_publish`, `runner.rtf`, `runner.record_every` (current
-settings), `runner.nhistory` (number of recorded snapshots).
+`runner.paused`, `runner.steps_per_publish`, `runner.rtf`, `runner.record_every`,
+`runner.schedule`, `runner.params` (current settings, see the `:volume` and `:params` commands),
+`runner.nhistory` (number of recorded snapshots).
 """
 mutable struct LiveRunner{S<:SimState}
     const state::S
     const Δt::Float64
-    const schedule::VolumeSchedule
+    @atomic schedule::VolumeSchedule
     const commands::Channel{Pair{Symbol,Any}}
     const history::Vector{Snapshot}
     const history_lock::ReentrantLock
@@ -46,6 +47,7 @@ mutable struct LiveRunner{S<:SimState}
     @atomic steps_per_publish::Int
     @atomic rtf::Float64
     @atomic record_every::Int
+    @atomic params::Params
     task::Union{Nothing,Task}
 end
 
@@ -55,6 +57,7 @@ mutable struct _LiveControl
     spp::Int              # steps per publish
     rtf::Float64          # real-time factor: simulated time per wall-clock second (Inf = unthrottled)
     pending::Int          # requested single steps (while paused)
+    sched::VolumeSchedule # target-volume schedule in use
     stop::Bool
     anchor_wall::Float64  # throttle anchor (wall time, simulated time)
     anchor_t::Float64
@@ -66,7 +69,9 @@ end
                max_steps=typemax(Int), t_end=Inf, callback=nothing, logerrors=true) -> LiveRunner
 
 Start the simulation in a task on the default thread pool (`Threads.@spawn :default`) and return
-immediately. The task repeatedly calls `step!(state, Δt, schedule)` and publishes a
+immediately. The task repeatedly calls `step!(state, Δt, schedule)` (with `opts.adaptive`:
+[`adaptive_step!`](@ref), starting with `Δt` and then using the proposed step size, ending
+exactly at `t_end`) and publishes a
 [`Snapshot`](@ref) every `steps_per_publish` steps (and after every manual step, on pause and at
 the end) into a lock-free "latest snapshot" slot that [`latest_snapshot`](@ref) reads. The initial
 state is published before the first step.
@@ -99,8 +104,9 @@ function start_live(st::SimState, Δt::Real; schedule::VolumeSchedule=VolumeSche
     max_history >= 2 || throw(ArgumentError("max_history must be ≥ 2"))
     r = LiveRunner(st, Float64(Δt), schedule, Channel{Pair{Symbol,Any}}(Inf), Snapshot[],
                    ReentrantLock(), Int(max_history), nothing, :starting, nothing, 0, 0, 0,
-                   paused, Int(steps_per_publish), Float64(rtf), Int(record_every), nothing)
-    ctl = _LiveControl(paused, Int(steps_per_publish), Float64(rtf), 0, false, 0.0, 0.0)
+                   paused, Int(steps_per_publish), Float64(rtf), Int(record_every), st.params,
+                   nothing)
+    ctl = _LiveControl(paused, Int(steps_per_publish), Float64(rtf), 0, schedule, false, 0.0, 0.0)
     r.task = Threads.@spawn :default _live_loop!(r, ctl, Int(record_every), Int(max_steps),
                                                  Float64(t_end), callback, logerrors)
     return r
@@ -123,6 +129,12 @@ Queue a command for the solver task (never blocks). Commands are applied in orde
 - `:step` — when paused, do `arg` (default 1) steps and publish each; ignored while running,
 - `:speed` — steps per publish (`arg::Integer ≥ 1`),
 - `:rtf` — real-time factor, simulated time per wall-clock second (`arg > 0`, `Inf` = unthrottled),
+- `:volume` — new target-volume schedule (`arg::VolumeSchedule`) from the next step on; the
+  target volume is set to `arg.V0rest` at once, so `VolumeSchedule(V0)` holds the volume at `V0`
+  and `VolumeSchedule(V0; V0grad=g)` starts a sawtooth from `V0` (see [`next_V0`](@ref)),
+- `:params` — new model constants (`arg::Params`) from the next step on (the kept factorisation
+  is discarded); the history keeps the snapshots, [`live_run`](@ref) reports the constants in
+  use when it is called,
 - `:stop` — stop the task (see also [`stop_live!`](@ref)).
 Returns `false` (and does nothing) if the task has already ended.
 """
@@ -136,6 +148,15 @@ function send_command!(r::LiveRunner, cmd::Symbol, arg=nothing)
     elseif cmd === :step
         (arg === nothing || (arg isa Integer && arg >= 1)) ||
             throw(ArgumentError(":step needs nothing or an integer ≥ 1"))
+    elseif cmd === :params
+        arg isa Params || throw(ArgumentError(":params needs a Params"))
+        all(k -> isfinite(getfield(arg, k)), fieldnames(Params)) ||
+            throw(ArgumentError(":params: all constants must be finite"))
+    elseif cmd === :volume
+        arg isa VolumeSchedule || throw(ArgumentError(":volume needs a VolumeSchedule"))
+        (isfinite(arg.V0rest) && arg.V0rest > 0 && isfinite(arg.V0grad) && arg.V0grad >= 0 &&
+         (arg.V0grad == 0 || arg.V0thresh > arg.V0rest)) ||
+            throw(ArgumentError(":volume needs V0rest > 0, V0grad ≥ 0 and V0thresh > V0rest"))
     end
     (r.task === nothing || istaskdone(r.task)) && return false
     put!(r.commands, cmd => arg)
@@ -230,7 +251,7 @@ function live_run(r::LiveRunner)
     snaps = live_history(r)
     st = r.state
     runtime = sum((s.stats.wall for s in snaps); init=0.0)
-    return Run(st.mesh, st.params, st.opts, r.schedule, snaps, runtime)
+    return Run(st.mesh, r.params, st.opts, r.schedule, snaps, runtime)
 end
 
 function Base.show(io::IO, r::LiveRunner)
@@ -307,6 +328,14 @@ function _handle!(r::LiveRunner, ctl::_LiveControl, cmd::Pair{Symbol,Any})
         ctl.rtf = Float64(arg)
         @atomic r.rtf = ctl.rtf
         _reanchor!(ctl, r.state)
+    elseif c === :volume
+        ctl.sched = arg::VolumeSchedule
+        @atomic r.schedule = ctl.sched
+        r.state.V0 = ctl.sched.V0rest
+    elseif c === :params
+        r.state.params = arg::Params
+        @atomic r.params = r.state.params
+        invalidate_factorization!(r.state)
     elseif c === :stop
         ctl.stop = true
     end
@@ -326,6 +355,7 @@ function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_st
         rec > 0 && (rec = _record!(r, snap, rec, pend))
         _publish!(r, snap)
         unpublished = 0                # steps since the last publish
+        h = r.Δt                       # adaptive Δt: size proposed for the next step
         stats = StepStats()
         _reanchor!(ctl, st)
         final = :stopped
@@ -351,7 +381,8 @@ function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_st
                 ctl.stop && break
             end
             ctl.stop && (final = :stopped; break)
-            if st.step - step0 >= max_steps || st.t >= t_end - 0.5 * r.Δt
+            if st.step - step0 >= max_steps ||
+               (st.opts.adaptive ? st.t >= t_end : st.t >= t_end - 0.5 * r.Δt)
                 final = :finished
                 break
             end
@@ -367,7 +398,11 @@ function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_st
             # 3. one step
             manual = ctl.pending > 0
             manual && (ctl.pending -= 1)
-            stats = step!(st, r.Δt, r.schedule, ws)
+            if st.opts.adaptive
+                stats, h = adaptive_step!(st, h, ctl.sched; tstop=t_end, ws=ws)
+            else
+                stats = step!(st, r.Δt, ctl.sched, ws)
+            end
             @atomic r.steps += 1
             unpublished += 1
             snap = nothing

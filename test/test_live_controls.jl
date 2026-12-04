@@ -1,0 +1,68 @@
+# Live runner: changing the target volume (:volume) and the model constants (:params) while it
+# runs; adaptive steps (opts.adaptive).
+using HydraFast, Test
+
+@testset "live :volume — constant volume and sawtooth while running" begin
+    X, tris = icosphere(2)
+    st = SimState(Mesh(X, tris), X, initial_psi(:monopole, X, tris))
+    V0 = st.V0
+    r = start_live(st, 0.02; paused=true, record_every=1)
+    @test_throws ArgumentError send_command!(r, :volume, 1.0)
+    @test_throws ArgumentError send_command!(r, :volume, VolumeSchedule(-1.0))
+    @test_throws ArgumentError send_command!(r, :volume, VolumeSchedule(V0; V0grad=1.0, V0thresh=V0))
+    # constant volume 1.2·V0
+    send_command!(r, :volume, VolumeSchedule(1.2V0))
+    send_command!(r, :step, 3)
+    t0 = time()
+    while r.steps < 3 && time() - t0 < 60
+        sleep(0.01)
+    end
+    s = latest_snapshot(r)
+    @test s.V0 == 1.2V0
+    @test abs(s.V - 1.2V0) / V0 < 0.1           # the penalty leaves V a few % below V0
+    @test r.schedule.V0rest == 1.2V0 && r.schedule.V0grad == 0
+    # sawtooth from V0: grows by V0grad·Δt per step, reset above V0 + 0.5
+    send_command!(r, :volume, VolumeSchedule(V0; V0grad=10.0))
+    send_command!(r, :step, 8)
+    while r.steps < 11 && time() - t0 < 60
+        sleep(0.01)
+    end
+    stop_live!(r)
+    v0s = [h.V0 for h in live_history(r)[5:end]]
+    @test minimum(v0s) ≈ V0 && maximum(v0s) > V0 + 0.3 && maximum(v0s) <= V0 + 0.5 + 0.2 + 1e-12
+    @test any(diff(v0s) .< 0)                      # at least one reset
+    @test live_run(r).schedule.V0grad == 10.0
+end
+
+@testset "live :params — new constants from the next step" begin
+    X, tris = icosphere(2)
+    mk() = SimState(Mesh(X, tris), X, initial_psi(:monopole, X, tris); opts=Options(newton=:chord))
+    r = start_live(mk(), 0.02; paused=true)
+    @test_throws ArgumentError send_command!(r, :params, 1.0)
+    @test_throws ArgumentError send_command!(r, :params, Params(η=Inf))
+    p2 = Params(σ0=5.0, κ1=20.0)
+    send_command!(r, :step, 2)
+    t0 = time()
+    while r.steps < 2 && time() - t0 < 60      # commands are applied between steps, so wait
+        sleep(0.01)
+    end
+    send_command!(r, :params, p2)
+    send_command!(r, :step, 2)
+    while r.steps < 4 && time() - t0 < 60
+        sleep(0.01)
+    end
+    stop_live!(r)
+    @test r.params == p2 && r.state.params == p2 && live_run(r).params == p2
+    # same as stepping by hand with the constants switched after two steps
+    st = mk()
+    for _ in 1:2
+        step!(st, 0.02, VolumeSchedule(st.V0))
+    end
+    st.params = p2
+    invalidate_factorization!(st)
+    for _ in 1:2
+        step!(st, 0.02, VolumeSchedule(st.V0))
+    end
+    @test latest_snapshot(r).ψ ≈ st.ψ rtol = 1e-8
+    @test latest_snapshot(r).x ≈ st.x rtol = 1e-8
+end
