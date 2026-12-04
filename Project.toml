@@ -1,0 +1,34 @@
+name = "HydraFast"
+uuid = "c1dc2b52-866f-4280-b2df-8f4388b0dcb3"
+version = "0.1.0"
+
+[deps]
+ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
+JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+
+[weakdeps]
+GLMakie = "e9467ef8-e4e7-5192-8a1a-b1aee30e663a"
+
+[extensions]
+HydraFastGLMakieExt = "GLMakie"
+
+[compat]
+ForwardDiff = "0.10, 1"
+GLMakie = "0.10, 0.11, 0.12, 0.13"
+JLD2 = "0.4, 0.5, 0.6"
+LinearAlgebra = "1"
+Printf = "1"
+SparseArrays = "1"
+StaticArrays = "1"
+julia = "1.10"
+
+[extras]
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Random", "Test"]

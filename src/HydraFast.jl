@@ -1,0 +1,66 @@
+"""
+    HydraFast
+
+Fast solver for the Hydra mechanochemical shell model of `Hydra_General`
+(https://github.com/dietmaroelz/Hydra_General). See `TASK.md` for the model and `README.md`
+for usage. Defaults reproduce the reference behaviour; every deviation is an option in
+[`Options`](@ref) and is listed in `CHANGES.md`.
+
+Internal conventions
+- DOFs are interleaved: `x = [x1, y1, z1, x2, y2, z2, …]` (length `3N`).
+- ψ is piecewise constant per triangle (one value per face).
+- Triangles are oriented once so that `det(x1, x2, x3) > 0` on the reference sphere.
+"""
+module HydraFast
+
+using LinearAlgebra
+using SparseArrays
+using StaticArrays
+using ForwardDiff
+using JLD2
+using Printf
+using Base.Threads
+
+include("params.jl")
+include("mesh.jl")
+include("elements.jl")
+include("assembly.jl")
+include("solver.jl")
+include("integrators.jl")
+include("simulate.jl")
+include("io.jl")
+include("live.jl")
+
+# parameters and options
+export Params, Options, kappa, dkappa
+# mesh
+export Mesh, Spheroid, nnodes, ntris, ndofs, nodes_to_x, x_to_nodes
+export load_ic, read_off, icosphere, initial_psi, mesh_from_spheroid
+# elements and assembly
+export ADElements, AnalyticElements, SignedVolume, AbsVolume
+export element_energy, element_grad, element_hess, volume_grad, volume_hess
+export LinearFaces, StageFaces, Assembler, face_energies!, total_volume
+# solver and time integration
+export SimState, SolveStats, solve_equilibrium!, total_energy
+export VolumeSchedule, StepStats, Snapshot, Run, step!, simulate, run_simulation
+# io and live runner
+export save_run, load_run, export_spheroid, export_simulation
+export LiveRunner, start_live, latest_snapshot, send_command!, stop_live!
+export viewer, replay
+
+"""
+    viewer(args...; kwargs...)
+
+Interactive GLMakie viewer (live run or replay). Implemented in the package extension
+`HydraFastGLMakieExt`; load it with `using GLMakie` first.
+"""
+function viewer end
+
+"""
+    replay(run::Run; kwargs...)
+
+Replay a stored [`Run`](@ref) in the GLMakie viewer (time slider). Needs `using GLMakie`.
+"""
+function replay end
+
+end # module
