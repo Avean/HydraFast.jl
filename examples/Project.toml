@@ -1,0 +1,10 @@
+[deps]
+GLMakie = "e9467ef8-e4e7-5192-8a1a-b1aee30e663a"
+HydraFast = "c1dc2b52-866f-4280-b2df-8f4388b0dcb3"
+
+[sources]
+HydraFast = {path = ".."}
+
+[compat]
+GLMakie = "0.13"
+julia = "1.11"
