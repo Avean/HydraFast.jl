@@ -346,6 +346,59 @@ the energy is minimised over R and the positions on the sphere).
   approaches the constrained radius), `test_live_controls.jl` (`:shape` on and off while
   running), GUI self-check (toggle → all nodes on one sphere).
 
+## Head formation from a uniform state (experiments, no code change)
+
+Question (user): uniform ψ + a small perturbation, sphere as the start shape, with pumping —
+does a head grow, and does the pumping have to be larger?
+
+Setup: legacy Euler Δt = 0.02, chord Newton, free shape, start x = reference sphere (not in
+equilibrium); ψ0 = 0.05 + 0.01·U(0,1) per face (seeded); V0 sawtooth from 1.5·V(sphere),
+growing by `grad` per unit time, reset when V0 > rest + `amp` (volume units; V(sphere) = 4.15
+for icosphere 3, so the reference default amp = 0.5 is +8 % of the rest volume). Metrics:
+polarisation P = |Σ A ψ̃ ĉ| / Σ A ψ̃ (ψ̃ = ψ − min ψ; 0 uniform, ≈ 0.5 half sphere, ≈ 0.7 a cap
+of 25 % of the area), connected regions above the mid-range, bulge = mean radius of the 5 %
+nodes in the head direction / mean radius − 1. "Head" = one spot, max ψ − min ψ > 0.5 and
+P > 0.4 over the last 10 time units. Scripts: `examples/head_formation/`; figures and runs:
+`out/head_formation/` (`head_C1…C4.png`, `run_C*.jld2` for `examples/replay.jl`).
+
+1. Default constants, constant V0 = 1.5·V, icosphere 3: ψ → 0.014 uniformly from any uniform
+   start (0, 0.5, 1). The legacy source σ0·W_k scales with the face area: uniform strain
+   density w = 1.5(R² − 1)² = 0.073 at R = 1.105, ψ* = σ0·A0·w = 20·0.0098·0.073. No pattern.
+2. Heads do form: one cap with ψ = 1 on 21–26 % of the area, bulging out (+0.16 … +0.31 of the
+   mean radius, asphericity 0.22–0.42), P ≈ 0.7. On icospheres the direction is random (seeds
+   1–5: cosines between head directions −0.85 … +0.94). The uniform state is linearly
+   unstable: formation time 14.5 / 20 / 25.5 / 36.5 / 46.5 for noise 1e-2 / 1e-3 / 1e-4 / 1e-6 /
+   1e-8 (∝ log(1/noise), growth rate ≈ 0.43 per unit time). Without noise the symmetric
+   icosphere keeps the icosahedral pattern (no head within t = 50).
+3. The trigger is the inflation, not the oscillation (icosphere 3, T = 60):
+
+   | source | sawtooth grad 1: no head | head | too much | constant V0: no head | head | too much |
+   |---|---|---|---|---|---|---|
+   | legacy σ0 = 20 | amp ≤ 6 (V0 ≤ 2.94·V) | amp 7–16 (V0 ≤ 3.2–5.4·V) | – | ≤ 2.0·V | 2.5–4.0·V | 5·V: ψ ≈ 1 everywhere |
+   | density σ0 = 0.8 | amp ≤ 1 (V0 ≤ 1.75·V) | amp 1.5–6 (V0 ≤ 1.87–2.94·V) | amp 8: uniform, mean ψ 0.63 | 1.5·V | 1.75–2.0·V | 2.5·V: patch of 67 %; ≥ 3·V: ψ = 1 |
+
+   The rate (grad 0.2–10) hardly matters; what matters is how far V0, hence the strain, goes.
+   Too much inflation saturates a large patch or the whole surface: there is a window.
+4. Mesh dependence of the legacy source (effective σ0·A0 drops 4× per refinement): head from the
+   default sawtooth (amp 0.5) on IC_Even160, from amp 2 on icosphere 2, from amp 7 on icosphere 3;
+   on IC_Even81 already at constant V0 = 1.5·V (the reference default). There the head always
+   forms at the same place (all seeds and without noise; cos 0.93 to the 8 largest faces, face
+   areas 0.050–0.116): a template of the irregular mesh, not spontaneous symmetry breaking. With
+   `source = :density`, σ0 = 20·mean A0 = 1.56 on the same mesh, the direction follows the seed.
+   `source = :density`, σ0 = 0.8 (≈ legacy σ0 = 20 at A0 = 0.04, i.e. icosphere 2 / IC_Even160)
+   gives the same head on icosphere 3 and 4 (P 0.73, area 0.25, bulge +0.214, t ≈ 15–17.5).
+5. Pumping switched off afterwards (V0 = 1.5·V constant): with the density source (σ0 = 0.8) the
+   head stays although the uniform state is stable there (bistable; it shrinks to 13 % of the
+   area, P 0.85, bulge +0.19). With the legacy source on icosphere 3 it vanishes within ≈ 10
+   time units (ψ back to 0.014).
+6. With `shape = :sphere` (no bulging possible) the head forms as well (P 0.66): the feedback
+   works through the tangential stretching of the soft region. After the pumping stops the spot
+   shrinks to an irregular strip (8 % of the area).
+7. The spot boundaries are ragged at the mesh scale: the model has no ψ diffusion, so nothing
+   sets a smooth boundary or a length scale below the mechanical one.
+
+Cost: icosphere 3, T = 50 (2500 Euler steps): 3–8 s per run; icosphere 4: 30–45 s.
+
 ## Needs manual check on the user's PC
 
 - GUI viewer (`julia --project=examples -t 7,1 examples/live_viewer.jl 5`): look and layout of the
