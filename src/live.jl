@@ -199,7 +199,8 @@ isrunning(r::LiveRunner) = r.task !== nothing && !istaskdone(r.task)
     live_history(r::LiveRunner, i) -> Snapshot
 
 Copy of the recorded history (`record_every > 0` in [`start_live`](@ref)), or its `i`-th entry.
-The number of entries is `r.nhistory` (atomic).
+The number of entries is `r.nhistory` (atomic). The solver may thin the history between reading
+`r.nhistory` and this call, so `i` is clamped to the current number of entries.
 """
 function live_history(r::LiveRunner)
     lock(r.history_lock)
@@ -213,7 +214,7 @@ end
 function live_history(r::LiveRunner, i::Integer)
     lock(r.history_lock)
     try
-        return r.history[i]
+        return r.history[clamp(i, 1, length(r.history))]
     finally
         unlock(r.history_lock)
     end
@@ -247,11 +248,22 @@ function _publish!(r::LiveRunner, snap::Snapshot)
     return snap
 end
 
-function _record!(r::LiveRunner, snap::Snapshot, rec::Int)
-    lock(r.history_lock)
+# Recorded snapshots first go to `pend` (owned by the solver task) and are moved to the history
+# under the lock. The solver never waits for a reader: during the run it only uses `trylock`,
+# and if a reader holds the lock the snapshots stay in `pend` until the next recorded step
+# (`wait = true` only for the final flush). The history is thinned (every second entry dropped,
+# `record_every` doubled) while it exceeds `max_history`. Returns the current `record_every`.
+function _flush_history!(r::LiveRunner, pend::Vector{Snapshot}, rec::Int, wait::Bool)
+    isempty(pend) && return rec
+    if wait
+        lock(r.history_lock)
+    else
+        trylock(r.history_lock) || return rec
+    end
     try
-        push!(r.history, snap)
-        if length(r.history) > r.max_history
+        append!(r.history, pend)
+        empty!(pend)
+        while length(r.history) > r.max_history
             keepat!(r.history, 1:2:length(r.history))
             rec *= 2
             @atomic r.record_every = rec
@@ -261,6 +273,11 @@ function _record!(r::LiveRunner, snap::Snapshot, rec::Int)
         unlock(r.history_lock)
     end
     return rec
+end
+
+function _record!(r::LiveRunner, snap::Snapshot, rec::Int, pend::Vector{Snapshot})
+    push!(pend, snap)
+    return _flush_history!(r, pend, rec, false)
 end
 
 function _reanchor!(ctl::_LiveControl, st::SimState)
@@ -300,12 +317,13 @@ end
 function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_steps::Int,
                      t_end::Float64, callback, logerrors::Bool)
     st = r.state
-    ws = IntegratorWork(st)            # integrator work vectors, reused for every step
+    rec = record_every
+    pend = Snapshot[]                  # recorded snapshots not yet in the history
     try
+        ws = IntegratorWork(st)        # integrator work vectors, reused for every step
         step0 = st.step
-        rec = record_every
         snap = Snapshot(st)
-        rec > 0 && (rec = _record!(r, snap, rec))
+        rec > 0 && (rec = _record!(r, snap, rec, pend))
         _publish!(r, snap)
         unpublished = 0                # steps since the last publish
         stats = StepStats()
@@ -355,7 +373,7 @@ function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_st
             snap = nothing
             if rec > 0 && (st.step - step0) % rec == 0
                 snap = Snapshot(st, stats)
-                rec = _record!(r, snap, rec)
+                rec = _record!(r, snap, rec, pend)
             end
             if manual || unpublished >= ctl.spp
                 _publish!(r, snap === nothing ? Snapshot(st, stats) : snap)
@@ -369,6 +387,7 @@ function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_st
             yield()   # lets the caller's tasks run if they share this thread (-t 1)
         end
         unpublished > 0 && _publish!(r, Snapshot(st, stats))
+        rec = _flush_history!(r, pend, rec, true)
         @atomic r.status = final
     catch e
         bt = catch_backtrace()
@@ -376,6 +395,7 @@ function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_st
         @atomic r.status = :failed
         logerrors && @error "HydraFast live runner: the simulation task failed" exception = (e, bt)
     finally
+        isempty(pend) || _flush_history!(r, pend, rec, true)   # history up to a failure
         @atomic r.paused = ctl.paused
     end
     return nothing

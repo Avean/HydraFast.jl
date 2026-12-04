@@ -1,7 +1,7 @@
 # Unattended self-check of the GLMakie viewer (M4). Opens windows for about two minutes in total
 # and closes them; needs no input.
 #
-#   julia --project=examples -t 7,1 examples/gui_selfcheck.jl [level=5] [seconds=10]
+#   julia --project=examples -t 7,1 examples/gui_selfcheck.jl [level=5] [seconds=10] [newton=chord]
 #
 # 1. live viewer on icosphere(level) (level 5 = 10 242 nodes), monopole IC;
 #    camera spins at 45°/s; frame intervals are logged
@@ -18,6 +18,7 @@ using GLMakie: Makie
 const HFX = Base.get_extension(HydraFast, :HydraFastGLMakieExt)
 HFX === nothing && error("HydraFastGLMakieExt did not load")
 const OUT = normpath(joinpath(@__DIR__, "..", "out", "gui_selfcheck"))
+const NEWTON = Symbol(get(ARGS, 3, "chord"))     # equilibrium solver: :chord or :full
 
 # --- measurement helpers -----------------------------------------------------------------------
 
@@ -117,7 +118,9 @@ function main(level::Int, seconds::Float64)
     X, tris = icosphere(level)
     mesh = HydraFast.Mesh(X, tris)
     ψ0 = initial_psi(:monopole, X, tris)
-    st = SimState(mesh, X, ψ0; opts=Options(threads=0))
+    BLAS.set_num_threads(1)
+    st = SimState(mesh, X, ψ0; opts=Options(threads=0, newton=NEWTON))   # see live_viewer.jl
+    say("solver: newton = :", NEWTON, ", BLAS threads ", BLAS.get_num_threads())
     say("mesh: icosphere($level), ", mesh.N, " nodes, ", length(mesh.tris), " faces")
 
     # solver task thread usage (written only by the solver task)

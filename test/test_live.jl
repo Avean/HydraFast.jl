@@ -167,3 +167,26 @@ end
     @test_throws ArgumentError start_live(st, 0.02; rtf=0)
     @test_throws ArgumentError start_live(st, 0.02; max_history=1)
 end
+
+@testset "a reader holding the history lock never blocks the solver" begin
+    st = live_state()
+    r = start_live(st, 0.02; record_every=1, max_history=8, max_steps=40, paused=true)
+    @test waitfor(() -> live_status(r) === :paused)
+    lock(r.history_lock)                 # a slow reader
+    try
+        send_command!(r, :step, 30)
+        @test waitfor(() -> @atomic(r.steps) >= 30; timeout=60)   # steps go on meanwhile
+        @test r.nhistory == 1            # step 0 only; the rest waits in the solver's buffer
+    finally
+        unlock(r.history_lock)
+    end
+    send_command!(r, :resume)
+    wait(r)
+    h = HydraFast.live_history(r)
+    # every multiple of the final record_every, nothing lost or duplicated
+    @test [s.step for s in h] == collect(0:r.record_every:40)
+    @test length(h) <= 8
+    # an index beyond the (possibly just thinned) history is clamped
+    @test HydraFast.live_history(r, 10^6).step == h[end].step
+    @test HydraFast.live_history(r, 0).step == 0
+end

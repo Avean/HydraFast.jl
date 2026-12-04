@@ -14,7 +14,13 @@ ic = Symbol(get(ARGS, 2, "monopole"))           # :monopole, :dimple, :smooth, :
 X, tris = icosphere(level)
 mesh = HydraFast.Mesh(X, tris)                  # `Mesh` alone is ambiguous with Makie.Mesh
 ψ0 = initial_psi(ic, X, tris)
-st = SimState(mesh, X, ψ0; opts=Options(threads=0))   # threaded assembly on the default pool
+# Chord Newton keeps one factorisation for many steps: ≈ 3× faster per step and no allocation per
+# step (full Newton allocates ≈ 25 MB of CHOLMOD workspace per step at 10 242 nodes, and the GC
+# pauses make the view stutter). One BLAS thread: CHOLMOD gains nothing from more at these sizes
+# and slows down when the cores are busy.
+using LinearAlgebra: BLAS
+BLAS.set_num_threads(1)
+st = SimState(mesh, X, ψ0; opts=Options(threads=0, newton=:chord))   # threaded assembly
 println("$(mesh.N) nodes, $(length(mesh.tris)) faces; threads: ", Threads.nthreads(:default),
         " default + ", Threads.nthreads(:interactive), " interactive (main thread in :",
         Threads.threadpool(), ")")

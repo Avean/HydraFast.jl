@@ -781,10 +781,16 @@ function _on_tick!(v::HydraViewer, tick)
         end
     end
     # recording: read the last rendered frame
+    # recording: frames on a fixed grid of 1/fps (2 ms tolerance for the jitter of the 60 Hz
+    # tick); after a stall of more than two periods the grid restarts at the current tick
     rec = v.recorder
-    if rec !== nothing && now - rec.last_ns >= 1e9 / rec.fps
-        rec.last_ns = now
-        _capture_frame!(v, rec)
+    if rec !== nothing
+        period = round(Int64, 1e9 / rec.fps)
+        lag = Int64(now) - Int64(rec.last_ns)
+        if rec.last_ns == 0 || lag >= period - 2_000_000
+            rec.last_ns = (rec.last_ns == 0 || lag > 2period) ? now : rec.last_ns + UInt64(period)
+            _capture_frame!(v, rec)
+        end
     end
     _update_overlay!(v, now)
     return
@@ -1009,6 +1015,7 @@ function export_mp4(v::HydraViewer, path::AbstractString=_outpath(v, "hydra_", "
         for i in idx
             _show!(v, snaps[i])
             _set_slider!(v, i)
+            _update_overlay!(v, time_ns(); force=true)     # the overlay shows this snapshot
             img = Makie.colorbuffer(v.screen, Makie.GLNative)
             Base.size(img) == (w, h) || error("window size changed during export")
             write(proc.in, img)

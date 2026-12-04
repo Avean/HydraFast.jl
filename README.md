@@ -118,7 +118,8 @@ In code (note: GLMakie also exports `Mesh`, so write `HydraFast.Mesh` after `usi
 ```julia
 using HydraFast, GLMakie
 X, tris = icosphere(5)
-st = SimState(HydraFast.Mesh(X, tris), X, initial_psi(:monopole, X, tris); opts=Options(threads=0))
+st = SimState(HydraFast.Mesh(X, tris), X, initial_psi(:monopole, X, tris);
+              opts=Options(threads=0, newton=:chord))   # chord Newton: no allocation per step
 v = viewer(st, 0.02; record_every=10)   # live: mouse/keys rotate, Space pause, S step, R reset
 wait(v)
 replay("out/run.jld2")                  # or replay(run::Run): time slider, PNG, MP4

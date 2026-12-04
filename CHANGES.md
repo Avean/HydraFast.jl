@@ -28,9 +28,12 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
   ‖∇E‖∞ < gtol, so results agree with full Newton within the solver tolerance (IC_Even160,
   50 legacy steps: positions 1.8e-10 after rigid alignment, ψ 3e-11; with V0grad = 20:
   4.1e-10 / 5e-11; the reference trajectories pass with `newton = :chord`). The chord
-  right-hand side is projected onto the complement of the rigid motions of the factorisation
-  point (the energy is invariant under them; this changes x only by a rigid motion of size
-  ≈ round-off).
+  right-hand side (and that of the volume constraint) is projected onto the complement of the
+  rigid motions of the factorisation point (the energy with the signed volume is invariant under
+  them; this changes x only by a rigid motion of size ≈ round-off). With
+  `volume_formula = :legacy_abs` there is no projection: Σ|det|/6 is not translation invariant
+  once a triangle has det < 0 (the projection made chord Newton and the constraint diverge on
+  such shapes; found in the M2/M6 verification).
 - Shift: before each factorisation the curvature of the rigid modes, λ_min(QᵀSQ), is estimated
   and the first shift is at least 1.5·max(0, −λ_min) (fewer failed factorisation attempts after
   a jump of V0).
@@ -38,6 +41,12 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
   (`EquilibriumSolver(asm; ordering=:auto)`).
 - Threaded assembly (`threads`): owner-computes partition of the nodes; S, g, ∇V bitwise
   identical to the serial assembly; energy and volume sums differ by round-off.
+- CHOLMOD calls without per-call copies: the solver keeps a CHOLMOD copy of the Hessian whose
+  values are refreshed before each numeric factorisation, and solves with `cholmod_l_solve2`
+  into reused arrays (SparseArrays internals, checked at construction with a fallback to
+  `cholesky!(F, Symmetric(S))` / `F \ b`). Same factorisation and solves (results identical to
+  ≤ 1e-12); per step at 10 242 nodes chord Newton allocates nothing instead of 5.5 MB, full
+  Newton 25 MB (CHOLMOD's workspace) instead of 49 MB.
 
 ## Model options (M6; defaults unchanged)
 
@@ -116,3 +125,8 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
 - The viewer is a package extension (`using GLMakie` loads it); the core package and the tests
   do not load GLMakie. On Windows the open viewer raises the render thread priority and requests
   1 ms timer resolution (both undone on close; keywords `boost_priority`, `hires_timer`).
+- The live runner moves recorded snapshots into the history with `trylock` (the solver never
+  waits for a reader; snapshots wait in a solver-local buffer while a reader holds the lock),
+  and `live_history(r, i)` clamps `i` to the current number of entries (the history can be
+  thinned concurrently).
+- The examples (`live_viewer.jl`, `gui_selfcheck.jl`) use `newton = :chord` and one BLAS thread.
