@@ -166,7 +166,7 @@ function TaskPartition(mesh::Mesh, ntasks::Integer)
 end
 
 """
-    Assembler(mesh::Mesh; backend=ADElements(), vformula=SignedVolume(), ntasks=1, minfaces=256)
+    Assembler(mesh::Mesh; backend=AnalyticElements(), vformula=SignedVolume(), ntasks=1, minfaces=256)
 
 Precomputed sparsity pattern of the `3N×3N` Hessian (full symmetric storage), the map from
 element entries to `nzval` (`pos[81(k−1) + 9(b−1) + a]` for element `k`, local row `a`,
@@ -177,7 +177,7 @@ local column `b`), and the output buffers:
 
 The pattern holds every coupling of two DOFs that share a triangle, plus the full diagonal
 (so it stays structurally non-singular even if a node belongs to no triangle).
-`backend` selects the element derivatives ([`ADElements`](@ref) or [`AnalyticElements`](@ref)),
+`backend` selects the element derivatives ([`AnalyticElements`](@ref), the default, or [`ADElements`](@ref)),
 `vformula` the volume formula ([`SignedVolume`](@ref) or [`AbsVolume`](@ref)).
 
 Threads: with `ntasks > 1` the assembly (`assemble!`, `assemble_gradient!`, and the energy and
@@ -198,7 +198,7 @@ struct Assembler{B<:ElementBackend,F<:VolumeFormula}
     part::TaskPartition
 end
 
-function Assembler(mesh::Mesh; backend::ElementBackend=ADElements(),
+function Assembler(mesh::Mesh; backend::ElementBackend=AnalyticElements(),
                    vformula::VolumeFormula=SignedVolume(), ntasks::Integer=1,
                    minfaces::Integer=256)
     ntasks >= 1 || throw(ArgumentError("ntasks must be ≥ 1, got $ntasks"))

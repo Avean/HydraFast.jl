@@ -103,7 +103,7 @@ end
         asm = Assembler(mesh)
         @test isconcretetype(typeof(asm))
         @test all(isconcretetype, fieldtypes(typeof(asm)))
-        @test asm.backend === ADElements() && asm.vformula === SignedVolume() && asm.ntasks == 1
+        @test asm.backend === AnalyticElements() && asm.vformula === SignedVolume() && asm.ntasks == 1
         S = asm.S
         n = 3N
         @test size(S) == (n, n)

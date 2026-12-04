@@ -9,6 +9,9 @@ using HydraFast, Test
     o = Options()
     @test (o.integrator, o.volume, o.source, o.clamp, o.volume_formula) ==
           (:euler, :penalty, :legacy, true, :signed)
+    @test (o.newton, o.elements, o.threads) == (:full, :analytic, 1)
+    @test Options(volume=:constraint).volume === :constraint
+    @test_throws ArgumentError Options(volume=:lagrange)
     @test_throws ArgumentError Options(integrator=:rk4)
     @test_throws ArgumentError Options(adaptive=true)
     o2 = Options(o; integrator=:trbdf2, adaptive=true)
