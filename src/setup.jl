@@ -164,6 +164,76 @@ function initial_psi(f::Function, X::AbstractMatrix, tris)
 end
 
 # ---------------------------------------------------------------------------------------------
+# ψ = level + perturbation, as a formula (GUI "initial ψ builder")
+# ---------------------------------------------------------------------------------------------
+
+"""
+    PSI_PERTURBATIONS
+
+Kinds of perturbation for [`psi_ic_formula`](@ref): `:none`, `:noise`, `:bump`, `:cap`,
+`:legendre`, `:azimuthal`.
+"""
+const PSI_PERTURBATIONS = (:none, :noise, :bump, :cap, :legendre, :azimuthal)
+
+# Legendre polynomials P_l(c), c = cos θ, l = 0…6 (|P_l| ≤ 1 on [-1, 1])
+const _LEGENDRE = ("1", "c", "(3c^2 - 1)/2", "(5c^3 - 3c)/2", "(35c^4 - 30c^2 + 3)/8",
+                   "(63c^5 - 70c^3 + 15c)/8", "(231c^6 - 315c^4 + 105c^2 - 5)/16")
+
+_fnum(x::Real) = (y = round(Float64(x); sigdigits=6); isinteger(y) && abs(y) < 1e6 ? string(Int(y)) : string(y))
+
+"""
+    psi_ic_formula(; level=0.5, amplitude=0.1, kind=:none, theta0=0, phi0=0, width=30, mode=2,
+                   clamp=true) -> String
+
+A ψ formula (see [`psi_formula`](@ref)) for a constant level plus one perturbation of the given
+`amplitude`. Angles in degrees; `(theta0, phi0)` is a point on the sphere (polar angle from the
+north pole, azimuth), `d` below its angular distance from the node.
+
+| `kind` | ψ |
+|---|---|
+| `:none` | `level` |
+| `:noise` | `level + amplitude·(2·rand() − 1)` (uniform, new numbers every run) |
+| `:bump` | `level + amplitude·exp(−d²/(2·width²))` (Gaussian bump) |
+| `:cap` | `level + amplitude` where `d < width`, else `level` |
+| `:legendre` | `level + amplitude·P_mode(cos θ)` (axisymmetric mode, `mode` = 0…6) |
+| `:azimuthal` | `level + amplitude·sin(θ)^mode·cos(mode·(φ − phi0))` (`mode` ≥ 1) |
+
+With `clamp = true` the result is wrapped in `clamp(…, 0, 1)` (ψ is a fraction).
+"""
+function psi_ic_formula(; level::Real=0.5, amplitude::Real=0.1, kind::Symbol=:none,
+                        theta0::Real=0, phi0::Real=0, width::Real=30, mode::Integer=2,
+                        clamp::Bool=true)
+    kind in PSI_PERTURBATIONS ||
+        throw(ArgumentError("unknown perturbation :$kind; expected one of $(join(PSI_PERTURBATIONS, ", "))"))
+    all(isfinite, (level, amplitude, theta0, phi0, width)) ||
+        throw(ArgumentError("level, amplitude and angles must be finite numbers"))
+    L, A = _fnum(level), _fnum(amplitude)
+    # angles stay in degrees inside the formula (deg2rad), so it reads as entered
+    t0, p0, w = "deg2rad($(_fnum(theta0)))", "deg2rad($(_fnum(phi0)))", "deg2rad($(_fnum(width)))"
+    pd = phi0 == 0 ? "φ" : "φ - $p0"
+    dist = theta0 == 0 ? "θ" :
+           "acos(clamp(cos(θ)*cos($t0) + sin(θ)*sin($t0)*cos($pd), -1, 1))"
+    ex = if kind === :none || amplitude == 0
+        L
+    elseif kind === :noise
+        "$L + $A*(2*rand() - 1)"
+    elseif kind === :bump
+        width > 0 || throw(ArgumentError("bump width must be positive"))
+        "$L + $A*exp(-$dist^2/(2*$w^2))"
+    elseif kind === :cap
+        width > 0 || throw(ArgumentError("cap radius (width) must be positive"))
+        "$L + $A*($dist < $w)"
+    elseif kind === :legendre
+        0 <= mode <= 6 || throw(ArgumentError("Legendre mode must be 0…6"))
+        "$L + $A*" * "(" * replace(_LEGENDRE[mode+1], "c" => "cos(θ)") * ")"
+    else
+        mode >= 1 || throw(ArgumentError("azimuthal mode must be ≥ 1"))
+        "$L + $A*sin(θ)^$mode*cos($mode*($pd))"
+    end
+    return clamp ? "clamp($ex, 0, 1)" : ex
+end
+
+# ---------------------------------------------------------------------------------------------
 # preset file: one `name = formula` per line, `#` starts a comment
 # ---------------------------------------------------------------------------------------------
 

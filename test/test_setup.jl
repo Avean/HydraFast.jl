@@ -140,3 +140,42 @@ end
     @test_throws ArgumentError parse_params("η=abc")
     @test_throws ArgumentError parse_params("η")
 end
+
+@testset "ψ = level + perturbation (builder)" begin
+    X, tris = icosphere(3)
+    ψc = initial_psi(psi_ic_formula(level=0.3, kind=:none), X, tris)
+    @test all(==(0.3), ψc)
+    @test initial_psi(psi_ic_formula(level=0.3, amplitude=0.0, kind=:bump), X, tris) == ψc
+    # Gaussian bump at the north pole: largest on the faces at the pole, symmetric in φ
+    f = psi_ic_formula(level=0.2, amplitude=0.5, kind=:bump, theta0=0, width=20)
+    ψ = initial_psi(f, X, tris)
+    θc = [acos(clamp(sum(X[t, 3]) / 3 / sqrt(sum(abs2, sum(X[t, :]; dims=1) ./ 3)), -1, 1)) for t in tris]
+    @test θc[argmax(ψ)] < deg2rad(10)
+    @test all(v -> 0.2 <= v <= 0.7, ψ)
+    @test maximum(ψ[θc .> deg2rad(120)]) < 0.2 + 1e-3
+    # cap of 30° around a point on the equator
+    ψ = initial_psi(psi_ic_formula(level=0, amplitude=1, kind=:cap, theta0=90, phi0=45, width=30), X, tris)
+    @test 0 < count(>(0.99), ψ) < length(ψ) / 8
+    # Legendre P2 and azimuthal modes against direct formulas
+    @test initial_psi(psi_ic_formula(level=0.5, amplitude=0.2, kind=:legendre, mode=2, clamp=false), X, tris) ≈
+          initial_psi("0.5 + 0.2*(3*cos(θ)^2 - 1)/2", X, tris)
+    @test initial_psi(psi_ic_formula(level=0.5, amplitude=0.2, kind=:azimuthal, mode=3, phi0=10, clamp=false), X, tris) ≈
+          initial_psi((θ, φ) -> 0.5 + 0.2 * sin(θ)^3 * cos(3 * (φ - deg2rad(10))), X, tris)
+    for l in 0:6
+        psi_formula(psi_ic_formula(kind=:legendre, mode=l))        # all modes compile
+    end
+    for k in PSI_PERTURBATIONS, t0 in (0, 60), p0 in (0, -30)     # all kinds and angle cases compile
+        psi_formula(psi_ic_formula(kind=k, theta0=t0, phi0=p0, mode=2))
+    end
+    @test initial_psi(psi_ic_formula(level=0, amplitude=1, kind=:cap, theta0=90, phi0=0, width=30), X, tris) ≈
+          initial_psi((θ, φ) -> acos(clamp(sin(θ) * cos(φ), -1, 1)) < deg2rad(30) ? 1 : 0, X, tris)
+    # clamp keeps ψ in [0, 1]; noise stays within level ± amplitude
+    @test all(v -> 0 <= v <= 1, initial_psi(psi_ic_formula(level=0.9, amplitude=0.5, kind=:legendre, mode=1), X, tris))
+    ψn = initial_psi(psi_ic_formula(level=0.5, amplitude=0.1, kind=:noise), X, tris)
+    @test all(v -> 0.4 <= v <= 0.6, ψn) && length(unique(ψn)) > 100
+    @test_throws ArgumentError psi_ic_formula(kind=:wave)
+    @test_throws ArgumentError psi_ic_formula(kind=:bump, width=0)
+    @test_throws ArgumentError psi_ic_formula(kind=:legendre, mode=7)
+    @test_throws ArgumentError psi_ic_formula(kind=:azimuthal, mode=0)
+    @test_throws ArgumentError psi_ic_formula(level=NaN)
+end

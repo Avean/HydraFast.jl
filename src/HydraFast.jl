@@ -53,7 +53,7 @@ export LiveRunner, start_live, latest_snapshot, send_command!, stop_live!
 export live_status, live_error, isrunning, live_history, live_run
 # simulation setup (GUI setup panel, scripts)
 export SimSetup, build_state, psi_formula, PsiFormula, PSI_BUILTINS, read_psi_presets,
-       save_psi_preset, parse_params, params_text
+       save_psi_preset, parse_params, params_text, psi_ic_formula, PSI_PERTURBATIONS
 export viewer, replay
 
 """
