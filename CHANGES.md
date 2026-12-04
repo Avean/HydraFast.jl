@@ -29,3 +29,29 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
   (see `legacy/README.md`). Triangles are exported in their original vertex order.
 - `initial_psi(:random, …)` draws one random number per (face, node) evaluation, as the
   reference `psiRandom` does (a shared node gets a different value in each face).
+
+## Time integration (M3; default integrator unchanged)
+
+- `integrator = :heun` (RK2, 2 equilibrium solves per step) and `integrator = :trbdf2`
+  (TR-BDF2, γ = 2 − √2; each implicit stage ψ_k = a_k + b_k·W_k(x) is solved as one
+  minimisation of Σ G_k(W_k) + η/2 (V0 − V)² with G_k'(w) = κ(a_k + b_k w)). Like the
+  reference loop, a step starts from the current x (a run from the undeformed sphere sees
+  W = 0 in the first evaluation of F); all stages of a fixed step use V0 from the start of the
+  step, and V0 then follows the reference rule `V0 > V0thresh ? V0rest : V0 + Δt·V0grad`.
+- Clamp (`clamp = true`) after every stage (Heun: ψ* and ψⁿ⁺¹; TR-BDF2: ψ^γ and ψⁿ⁺¹).
+  If the clamp changes ψⁿ⁺¹ in TR-BDF2, x is re-equilibrated for the clamped ψ (one extra
+  solve). While the clamp acts both methods are only first order; `simulate` logs one warning
+  per run and `StepStats.clamp_active` marks the steps.
+- Adaptive Δt (`integrator = :trbdf2, adaptive = true`; `simulate(state, tend::AbstractFloat;
+  Δt0, saveat)`, `adaptive_step!`): embedded error estimate of Hosea & Shampine (1996),
+  max-norm with atol + rtol·max(|ψⁿ|, |ψⁿ⁺¹|), step factor min(5, max(0.2, 0.9·err^(−1/3))),
+  bounds dtmin/dtmax. The target volume is a continuous-time sawtooth:
+  V0(t) = V0rest + V0grad·(t − t_reset), reset to V0rest exactly when it reaches V0thresh
+  (steps are truncated to end there), so V0 ∈ [V0rest, V0thresh). The reference and fixed-step
+  runs instead update V0 after each step with `V0 > V0thresh ? V0rest : V0 + Δt·V0grad`, so the
+  V0 used in solves overshoots V0thresh by up to Δt·V0grad and the reset comes one step after
+  the threshold is exceeded. Stage V0: value at the step start (`stage_V0 = :start`, default) or
+  at the stage times (`:stage`, keyword of `adaptive_step!`/`simulate`). After a reset, x is
+  re-equilibrated for V0rest before the next step (`reequilibrate = true`). Snapshots of
+  adaptive runs are taken at every step or exactly at the `saveat` times (steps are truncated to
+  hit them).

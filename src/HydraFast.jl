@@ -44,6 +44,7 @@ export LinearFaces, StageFaces, Assembler, face_energies!, total_volume
 # solver and time integration
 export SimState, SolveStats, solve_equilibrium!, total_energy
 export VolumeSchedule, StepStats, Snapshot, Run, step!, simulate, run_simulation
+export adaptive_step!, IntegratorWork
 # io and live runner
 export save_run, load_run, export_spheroid, export_simulation
 export LiveRunner, start_live, latest_snapshot, send_command!, stop_live!
