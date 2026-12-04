@@ -158,7 +158,8 @@ end
         opts = Options(newton=newton)
         s1 = SimState(mesh, X2, ψ0; opts=opts)
         s4 = SimState(mesh, X2, ψ0; opts=opts)
-        s4.solver = HydraFast.EquilibriumSolver(Assembler(mesh; ntasks=4, minfaces=1))
+        s4.solver = HydraFast.EquilibriumSolver(Assembler(mesh; ntasks=4, minfaces=1,
+                                                          backend=HydraFast.element_backend(opts)))
         @test nparts(s4.solver.asm) == 4
         r1 = simulate(s1, 3, 0.02)
         r4 = simulate(s4, 3, 0.02)
