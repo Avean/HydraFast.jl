@@ -2,17 +2,49 @@
 #
 # E(x) = Σ_k G_k(W_k(x)) + η/2 (V0 − V(x))²   (penalty, reference)
 # Newton: H = Σ[G'∇²W + G''∇W∇Wᵀ] − η(V0−V)∇²V  (sparse)  +  η∇V∇Vᵀ  (rank 1, Sherman–Morrison).
+#
+# Two variants (`Options.newton`):
+# - `:full`  — Newton, Hessian assembly and factorisation at every iteration (M1).
+# - `:chord` — modified Newton (M2): the factorisation of
+#       H_f = S(x_f) + μI + η ∇V(x_f) ∇V(x_f)ᵀ
+#   is kept across iterations, solves and time steps; the iterations use fresh gradients only
+#   (`assemble_gradient!`) and one triangular solve each (F \ ∇V(x_f) is cached per
+#   factorisation). Refactor (fresh `assemble!` + factorisation at the current x) when
+#     - the contraction ‖g_{k+1}‖₂/‖g_k‖₂ exceeds `chord_rate` (or a fresh Newton step needed
+#       backtracking),
+#     - `chord_max` chord iterations were done in this solve since the last factorisation
+#       (counted per solve: one factorisation typically serves many time steps),
+#     - V0 decreased since the previous solve (sawtooth reset), or after
+#       `invalidate_factorization!`,
+#     - a chord step is not a descent direction or the full chord step fails the Armijo test
+#       (then x is not moved and a Newton step is taken from a fresh factorisation).
+#   The gradient is projected onto the complement of the rigid motions of x_f before the chord
+#   solve: H_f is (nearly) singular in these 6 modes, and the current gradient — orthogonal to
+#   the rigid motions of the current x, not of x_f — would otherwise excite them with a factor 1/μ.
+#
+# Adaptive shift (TASK.md M1.5): start from max(μ_prev/100, 1e-10·scale), ×10 on failure (first
+# escalation to at least 1e-6·scale). Away from equilibrium H is indefinite mainly in the rigid
+# rotations: rotation invariance gives H·(Ωx) = Ω·∇E, so after a jump of V0 (large ∇E) the
+# linearised rotations have negative curvature (81 nodes, V0grad = 20: −0.18·scale, while the
+# non-rigid spectrum starts at +0.2·scale), and the trial-and-error search needed up to 8
+# attempts. M2 estimates this curvature before factorising, λ_R = λ_min(QᵀSQ) with Q the
+# orthonormal rigid motions of x (6 sparse mat-vecs), and starts from
+# μ = max(μ_prev/100, 1e-10·scale, 1.5·(−λ_R)).
 
 """
     SolveStats
 
 Counters and timings of one equilibrium solve.
-- `iterations` — Newton (or chord) iterations,
+- `iterations` — Newton/chord iterations (steps taken),
 - `factorizations` — numeric Cholesky factorisations (including failed shift attempts),
-- `solves` — triangular solves,
-- `t_assembly`, `t_factor`, `t_solve` — wall time in seconds,
+- `solves` — triangular solves (forward + backward substitution with the factor),
+- `t_assembly` — wall time in element loops (Hessian and gradient assembly, energies and
+  volumes of the line search), `t_factor`, `t_solve` — wall time in seconds,
 - `residual` — final ‖∇E‖∞,
-- `shift` — last diagonal shift μ.
+- `shift` — diagonal shift μ of the factorisation in use,
+- `hessians`, `gradients`, `energies` — number of Hessian assemblies, gradient-only
+  assemblies and energy/volume evaluations,
+- `chord_steps` — steps taken with a factorisation from an earlier point (`newton = :chord`).
 """
 Base.@kwdef mutable struct SolveStats
     iterations::Int = 0
@@ -23,33 +55,55 @@ Base.@kwdef mutable struct SolveStats
     t_solve::Float64 = 0.0
     residual::Float64 = NaN
     shift::Float64 = 0.0
+    hessians::Int = 0
+    gradients::Int = 0
+    energies::Int = 0
+    chord_steps::Int = 0
 end
+
+# Safety factor on the estimated negative curvature of the rigid modes.
+const _SHIFT_RIGID = 1.5
 
 """
     EquilibriumSolver
 
 Newton solver workspace: assembler, CHOLMOD factor (symbolic analysis done once at
-construction), adaptive shift, and work vectors. Created by [`SimState`](@ref).
+construction), adaptive shift, the data kept with the factorisation for chord Newton, and work
+vectors. Created by [`SimState`](@ref).
 """
 mutable struct EquilibriumSolver{A<:Assembler,F}
     asm::A
     F::F
-    μ::Float64             # current diagonal shift
+    μ::Float64             # shift of the current factorisation (last successful shift)
     factor_valid::Bool     # F holds a usable numeric factorisation (chord Newton)
-    chord_count::Int       # chord iterations since the last factorisation
-    FgV::Vector{Float64}   # F \ ∇V for the current factorisation
+    chord_count::Int       # chord iterations in the current solve since the last factorisation
+    FgV::Vector{Float64}   # F \ ∇V_f for the current factorisation
     dx::Vector{Float64}
     u::Vector{Float64}
     xt::Vector{Float64}
     rhs::Vector{Float64}
     g::Vector{Float64}     # full gradient ∇E
+    gVf::Vector{Float64}   # ∇V_f = ∇V at the factorisation point x_f
+    smden::Float64         # Sherman–Morrison denominator 1 + η ∇V_fᵀ F⁻¹ ∇V_f
+    Q::Matrix{Float64}     # orthonormal basis of the rigid motions at x_f (3N × 6)
+    SQ::Matrix{Float64}    # S·Q (3N × 6), work array of the shift estimate
+    R6::Matrix{Float64}    # QᵀSQ (6 × 6)
+    V0_last::Float64       # V0 of the previous solve (detects sawtooth resets)
+    nfact::Int             # numeric factorisations since construction (diagnostics)
 end
 
 EquilibriumSolver(mesh::Mesh, opts::Options) =
     EquilibriumSolver(Assembler(mesh; backend=element_backend(opts), vformula=volume_formula(opts),
                                 ntasks=nthreads_assembly(opts)))
 
-function EquilibriumSolver(asm::Assembler)
+"""
+    EquilibriumSolver(asm::Assembler; ordering=:auto)
+
+Solver workspace for the assembler `asm`. `ordering` is the fill-reducing ordering of the
+Cholesky factor: `:amd` (CHOLMOD's default), `:metis` (nested dissection), or `:auto` (the one
+with fewer nonzeros in the factor).
+"""
+function EquilibriumSolver(asm::Assembler; ordering::Symbol=:auto)
     S = asm.S
     n = size(S, 1)
     # symbolic analysis once, on an SPD matrix with the final sparsity pattern
@@ -59,10 +113,50 @@ function EquilibriumSolver(asm::Assembler)
             S.rowval[q] == j && (S.nzval[q] = 1.0)
         end
     end
-    F = cholesky(Symmetric(S))
+    F = _analyse(S, ordering)
     fill!(S.nzval, 0.0)
     z() = zeros(n)
-    return EquilibriumSolver(asm, F, 0.0, false, 0, z(), z(), z(), z(), z(), z())
+    return EquilibriumSolver(asm, F, 0.0, false, 0, z(), z(), z(), z(), z(), z(), z(), 1.0,
+                             zeros(n, 6), zeros(n, 6), zeros(6, 6), NaN, 0)
+end
+
+# Symbolic analysis (and a numeric factorisation of the SPD placeholder values in S) with the
+# requested fill-reducing ordering. On icospheres, METIS nested dissection gives 15–25% fewer
+# nonzeros in L than AMD from 2562 nodes on and 30–40% faster factorisations from 10 242 nodes
+# on (i7-9700K, 1 BLAS thread); AMD is slightly better below a few hundred nodes.
+function _analyse(S::SparseMatrixCSC{Float64,Int}, ordering::Symbol)
+    ordering in (:auto, :amd, :metis) ||
+        throw(ArgumentError("ordering must be :auto, :amd or :metis, got :$ordering"))
+    A = Symmetric(S)
+    F = cholesky(A)                                   # AMD
+    ordering === :amd && return F
+    p = _metis_perm(S)
+    if p === nothing
+        ordering === :metis && @warn "METIS ordering not available; using AMD"
+        return F
+    end
+    Fm = cholesky(A; perm=p)
+    return (ordering === :metis || nnz(Fm) < nnz(F)) ? Fm : F
+end
+
+# METIS nested-dissection permutation of S (postordered), through CHOLMOD's METIS interface;
+# `nothing` if not available. Uses SparseArrays internals, hence the guards.
+function _metis_perm(S::SparseMatrixCSC{Float64,Int})
+    Int === Int64 || return nothing
+    try
+        CM = SparseArrays.CHOLMOD
+        LSS = SparseArrays.LibSuiteSparse
+        A = CM.Sparse(Symmetric(S))
+        perm = Vector{Int64}(undef, size(S, 1))
+        ok = GC.@preserve A perm LSS.cholmod_l_metis(pointer(A), C_NULL, 0, 1, perm,
+                                                      CM.getcommon(Int64))
+        ok == 1 || return nothing
+        perm .+= 1
+        return isperm(perm) ? perm : nothing
+    catch err
+        err isa InterruptException && rethrow()
+        return nothing
+    end
 end
 
 """
@@ -139,6 +233,27 @@ Reference energy `Σ κ(ψ_k) W_k(x) + η/2 (V0 − V(x))²`.
 total_energy(st::SimState, ψ::AbstractVector{<:Real}, V0::Real, x::AbstractVector=st.x) =
     total_energy(st, LinearFaces(kappa.(Ref(st.params), ψ)), V0, x)
 
+"""
+    invalidate_factorization!(state) -> state
+
+Discard the factorisation kept by chord Newton (`newton = :chord`): the next solve starts with
+a fresh Hessian assembly and factorisation. Use it after a change that makes the previous
+Hessian a poor approximation (e.g. a jump of the target volume or of the positions). A decrease
+of `V0` between consecutive solves (sawtooth reset) is detected automatically.
+"""
+function invalidate_factorization!(st::SimState)
+    st.solver.factor_valid = false
+    return st
+end
+
+"""
+    solve_equilibrium!(state, ψ, V0; opts=state.opts) -> SolveStats
+    solve_equilibrium!(state, fm::FaceModel, V0; opts=state.opts) -> SolveStats
+
+Minimise `E(x; ψ, V0)` (or `Σ G_k(W_k) + η/2 (V0 − V)²` for a face model) over `x`, starting
+from `state.x` (updated in place), until ‖∇E‖∞ < `opts.gtol`. `opts.newton` selects full or
+chord Newton (see `src/solver.jl`); the assembly uses the threads `state` was created with.
+"""
 function solve_equilibrium!(st::SimState, ψ::AbstractVector{<:Real}, V0::Real; opts::Options=st.opts)
     @inbounds for k in eachindex(ψ)
         st.κ[k] = kappa(st.params, ψ[k])
@@ -148,22 +263,36 @@ end
 
 function solve_equilibrium!(st::SimState, fm::FaceModel, V0::Real; opts::Options=st.opts)
     opts.volume === :penalty || error("volume = :$(opts.volume) is not implemented yet")
-    return _newton_penalty!(st, fm, Float64(V0), opts)
+    s = st.solver
+    V0f = Float64(V0)
+    if V0f < s.V0_last               # sawtooth reset: the kept Hessian and shift are far off
+        s.factor_valid = false
+    end
+    s.V0_last = V0f
+    if opts.newton === :chord
+        return _chord_penalty!(st, fm, V0f, opts)
+    else
+        return _newton_penalty!(st, fm, V0f, opts)
+    end
 end
 
 # Mean absolute Hessian entry, used to scale the diagonal shift.
 _hscale(S::SparseMatrixCSC) = sum(abs, S.nzval) / max(length(S.nzval), 1)
 
-# Numeric factorisation of S + μI with the adaptive shift: start from the current μ, multiply
-# on failure (indefinite or singular). Returns the shift used.
-function _factorize!(s::EquilibriumSolver, stats::SolveStats)
+# Numeric factorisation of S + μI with the adaptive shift (see the header), then the data kept
+# with the factorisation: ∇V_f = asm.gV (gradient of the volume at the assembly point x),
+# F \ ∇V_f, the Sherman–Morrison denominator, and the rigid motions of x. Returns the shift.
+function _factorize!(s::EquilibriumSolver, η::Float64, x::Vector{Float64}, stats::SolveStats)
+    t0 = time_ns()
     S = s.asm.S
     scale = _hscale(S)
-    μ = max(s.μ / 100, 1e-10 * scale)
-    t0 = time_ns()
+    _rigid_basis!(s.Q, x)
+    λR = _rigid_curvature!(s)
+    μ = max(s.μ / 100, 1e-10 * scale, -_SHIFT_RIGID * λR)
     while true
         cholesky!(s.F, Symmetric(S); shift=μ, check=false)
         stats.factorizations += 1
+        s.nfact += 1
         issuccess(s.F) && break
         μ = max(10μ, 1e-6 * scale)
         isfinite(μ) || error("factorisation failed: Hessian is not finite")
@@ -171,10 +300,135 @@ function _factorize!(s::EquilibriumSolver, stats::SolveStats)
     stats.t_factor += (time_ns() - t0) * 1e-9
     s.μ = μ
     stats.shift = μ
+    t1 = time_ns()
+    copyto!(s.gVf, s.asm.gV)
+    copyto!(s.FgV, s.F \ s.gVf)
+    stats.solves += 1
+    stats.t_solve += (time_ns() - t1) * 1e-9
+    s.smden = 1 + η * dot(s.gVf, s.FgV)
     s.factor_valid = true
     s.chord_count = 0
     return μ
 end
+
+# Orthonormal basis (columns of Q) of the rigid motions of the configuration x: translations
+# and rotations about the centroid (modified Gram–Schmidt).
+function _rigid_basis!(Q::Matrix{Float64}, x::Vector{Float64})
+    N = length(x) ÷ 3
+    cx = cy = cz = 0.0
+    @inbounds for i in 1:N
+        cx += x[3i-2]
+        cy += x[3i-1]
+        cz += x[3i]
+    end
+    cx /= N
+    cy /= N
+    cz /= N
+    fill!(Q, 0.0)
+    @inbounds for i in 1:N
+        px = x[3i-2] - cx
+        py = x[3i-1] - cy
+        pz = x[3i] - cz
+        Q[3i-2, 1] = 1.0
+        Q[3i-1, 2] = 1.0
+        Q[3i, 3] = 1.0
+        Q[3i-1, 4] = -pz             # e_x × p
+        Q[3i, 4] = py
+        Q[3i-2, 5] = pz              # e_y × p
+        Q[3i, 5] = -px
+        Q[3i-2, 6] = -py             # e_z × p
+        Q[3i-1, 6] = px
+    end
+    @inbounds for j in 1:6
+        qj = view(Q, :, j)
+        for i in 1:(j-1)
+            qi = view(Q, :, i)
+            r = dot(qi, qj)
+            qj .-= r .* qi
+        end
+        nrm = norm(qj)
+        if nrm > 1e-12 * sqrt(N)
+            qj ./= nrm
+        else
+            fill!(qj, 0.0)            # degenerate configuration (e.g. collinear nodes)
+        end
+    end
+    return Q
+end
+
+# Smallest eigenvalue of QᵀSQ: curvature of the sparse Hessian part in the rigid motions
+# (∇V is orthogonal to them, so the rank-one term does not contribute).
+function _rigid_curvature!(s::EquilibriumSolver)
+    mul!(s.SQ, s.asm.S, s.Q)
+    mul!(s.R6, transpose(s.Q), s.SQ)
+    R = s.R6
+    @inbounds for j in 1:6, i in 1:(j-1)          # symmetrise (round-off)
+        a = (R[i, j] + R[j, i]) / 2
+        R[i, j] = a
+        R[j, i] = a
+    end
+    return eigmin(Symmetric(R))
+end
+
+# v ← v − Q Qᵀ v (Q with orthonormal columns).
+function _project_rigid!(v::Vector{Float64}, Q::Matrix{Float64})
+    @inbounds for j in 1:size(Q, 2)
+        qj = view(Q, :, j)
+        r = dot(qj, v)
+        v .-= r .* qj
+    end
+    return v
+end
+
+# ∇E and E at x from a gradient-only assembly; fills s.g. Returns (E, V).
+function _gradient!(st::SimState, fm::FaceModel, V0::Float64, x::Vector{Float64}, stats::SolveStats)
+    s = st.solver
+    asm = s.asm
+    η = st.params.η
+    t0 = time_ns()
+    EG, V = assemble_gradient!(asm, st.mesh, fm, x)
+    c = η * (V0 - V)
+    g = s.g
+    @inbounds for i in eachindex(g)
+        g[i] = asm.g[i] - c * asm.gV[i]
+    end
+    stats.gradients += 1
+    stats.t_assembly += (time_ns() - t0) * 1e-9
+    return EG + η / 2 * (V0 - V)^2, V
+end
+
+# Sparse Hessian part S, ∇E and E at x (V = V(x) known); fills asm.S and s.g. Returns (E, V).
+function _hessian!(st::SimState, fm::FaceModel, V0::Float64, x::Vector{Float64}, V::Float64,
+                   stats::SolveStats)
+    s = st.solver
+    asm = s.asm
+    η = st.params.η
+    t0 = time_ns()
+    c = η * (V0 - V)
+    EG, V = assemble!(asm, st.mesh, fm, x, c)
+    g = s.g
+    @inbounds for i in eachindex(g)
+        g[i] = asm.g[i] - c * asm.gV[i]
+    end
+    stats.hessians += 1
+    stats.t_assembly += (time_ns() - t0) * 1e-9
+    return EG + η / 2 * (V0 - V)^2, V
+end
+
+# E at y (energy/volume pass of the line search).
+function _energy!(st::SimState, fm::FaceModel, V0::Float64, y::Vector{Float64}, stats::SolveStats)
+    t0 = time_ns()
+    EG, V = energy_volume(st.solver.asm, st.mesh, fm, y)
+    stats.energies += 1
+    stats.t_assembly += (time_ns() - t0) * 1e-9
+    return EG + st.params.η / 2 * (V0 - V)^2
+end
+
+@inline _armijo(Et, E, t, slope) = Et <= E + 1e-4 * t * slope + 1e-12 * abs(E)
+
+# ---------------------------------------------------------------------------------------------
+# Full Newton (M1)
+# ---------------------------------------------------------------------------------------------
 
 # Full Newton with Sherman–Morrison for the rank-one penalty term and Armijo backtracking.
 function _newton_penalty!(st::SimState, fm::FaceModel, V0::Float64, opts::Options)
@@ -190,29 +444,24 @@ function _newton_penalty!(st::SimState, fm::FaceModel, V0::Float64, opts::Option
     for it in 0:opts.maxit
         t0 = time_ns()
         V = total_volume(asm, mesh, x)
-        c = η * (V0 - V)
-        EG, V = assemble!(asm, mesh, fm, x, c)
-        E = EG + η / 2 * (V0 - V)^2
-        @inbounds for i in eachindex(g)
-            g[i] = asm.g[i] - c * asm.gV[i]
-        end
         stats.t_assembly += (time_ns() - t0) * 1e-9
+        E, _ = _hessian!(st, fm, V0, x, V, stats)
         res = maximum(abs, g)
         stats.residual = res
         if res < opts.gtol
             stats.iterations = it
+            stats.shift = s.μ
             return stats
         end
-        _factorize!(s, stats)
+        _factorize!(s, η, x, stats)
         t1 = time_ns()
         @. s.rhs = -g
         u = s.F \ s.rhs
-        w = s.F \ asm.gV
-        stats.solves += 2
+        stats.solves += 1
         stats.t_solve += (time_ns() - t1) * 1e-9
-        γ = η * dot(asm.gV, u) / (1 + η * dot(asm.gV, w))
-        @. dx = u - γ * w
-        _linesearch!(st, fm, V0, E, g, dx, xt)
+        γ = η * dot(s.gVf, u) / s.smden
+        @. dx = u - γ * s.FgV
+        _linesearch!(st, fm, V0, E, g, dx, xt, stats)
     end
     error(@sprintf("Newton did not converge in %d iterations (‖∇E‖∞ = %.3e)",
                    opts.maxit, stats.residual))
@@ -222,7 +471,8 @@ end
 # accept x + t·dx if E(x + t·dx) ≤ E + 1e-4·t·slope + 1e-12·|E|. Falls back to steepest
 # descent if dx is not a descent direction. Updates st.x in place; returns t.
 function _linesearch!(st::SimState, fm::FaceModel, V0::Float64, E::Float64,
-                      g::Vector{Float64}, dx::Vector{Float64}, xt::Vector{Float64})
+                      g::Vector{Float64}, dx::Vector{Float64}, xt::Vector{Float64},
+                      stats::SolveStats=SolveStats())
     x = st.x
     slope = dot(g, dx)
     if !(slope < 0)
@@ -232,10 +482,159 @@ function _linesearch!(st::SimState, fm::FaceModel, V0::Float64, E::Float64,
     t = 1.0
     while true
         @. xt = x + t * dx
-        Et = total_energy(st, fm, V0, xt)
-        (Et <= E + 1e-4 * t * slope + 1e-12 * abs(E) || t <= 1e-12) && break
+        Et = _energy!(st, fm, V0, xt, stats)
+        (_armijo(Et, E, t, slope) || t <= 1e-12) && break
         t /= 2
     end
     copyto!(x, xt)
     return t
+end
+
+# ---------------------------------------------------------------------------------------------
+# Chord (modified) Newton (M2)
+# ---------------------------------------------------------------------------------------------
+
+# d = −H_f⁻¹ P_f g with H_f = S_f + μI + η∇V_f∇V_fᵀ (Sherman–Morrison, one triangular solve)
+# and P_f the projection onto the complement of the rigid motions of x_f.
+function _chord_direction!(s::EquilibriumSolver, η::Float64, stats::SolveStats)
+    t0 = time_ns()
+    rhs = s.rhs
+    @. rhs = -s.g
+    _project_rigid!(rhs, s.Q)
+    u = s.F \ rhs
+    stats.solves += 1
+    γ = η * dot(s.gVf, u) / s.smden
+    @. s.dx = u - γ * s.FgV
+    stats.t_solve += (time_ns() - t0) * 1e-9
+    return s.dx
+end
+
+# Newton step from a fresh factorisation at x: the full step is evaluated with the gradient
+# (saves a pass when it is accepted, the usual case); otherwise Armijo backtracking on the
+# energy as in `_linesearch!`, then the gradient at the accepted point. Returns (t, E, V).
+function _newton_step!(st::SimState, fm::FaceModel, V0::Float64, E::Float64, stats::SolveStats)
+    s = st.solver
+    asm = s.asm
+    η = st.params.η
+    x = st.x
+    g = s.g
+    d = s.dx
+    xt = s.xt
+    slope = dot(g, d)
+    if !(slope < 0)
+        @. d = -g
+        slope = -dot(g, g)
+    end
+    @. xt = x + d
+    t0 = time_ns()
+    EG, Vt = assemble_gradient!(asm, st.mesh, fm, xt)
+    stats.gradients += 1
+    stats.t_assembly += (time_ns() - t0) * 1e-9
+    Et = EG + η / 2 * (V0 - Vt)^2
+    if _armijo(Et, E, 1.0, slope)
+        copyto!(x, xt)
+        c = η * (V0 - Vt)
+        @inbounds for i in eachindex(g)
+            g[i] = asm.g[i] - c * asm.gV[i]
+        end
+        return 1.0, Et, Vt
+    end
+    t = 0.5
+    while true
+        @. xt = x + t * d
+        Et = _energy!(st, fm, V0, xt, stats)
+        (_armijo(Et, E, t, slope) || t <= 1e-12) && break
+        t /= 2
+    end
+    copyto!(x, xt)
+    E2, V2 = _gradient!(st, fm, V0, x, stats)
+    return t, E2, V2
+end
+
+# Chord step: accept the full step x + d if it is a descent direction and passes the Armijo
+# test (evaluated together with the gradient at x + d). Returns (accepted, E, V).
+function _chord_step!(st::SimState, fm::FaceModel, V0::Float64, E::Float64, V::Float64,
+                      stats::SolveStats)
+    s = st.solver
+    asm = s.asm
+    η = st.params.η
+    x = st.x
+    g = s.g
+    d = s.dx
+    xt = s.xt
+    slope = dot(g, d)
+    slope < 0 || return false, E, V
+    @. xt = x + d
+    t0 = time_ns()
+    EG, Vt = assemble_gradient!(asm, st.mesh, fm, xt)
+    stats.gradients += 1
+    stats.t_assembly += (time_ns() - t0) * 1e-9
+    Et = EG + η / 2 * (V0 - Vt)^2
+    _armijo(Et, E, 1.0, slope) || return false, E, V
+    copyto!(x, xt)
+    c = η * (V0 - Vt)
+    @inbounds for i in eachindex(g)
+        g[i] = asm.g[i] - c * asm.gV[i]
+    end
+    return true, Et, Vt
+end
+
+function _chord_penalty!(st::SimState, fm::FaceModel, V0::Float64, opts::Options)
+    s = st.solver
+    η = st.params.η
+    x = st.x
+    g = s.g
+    stats = SolveStats()
+    s.chord_count = 0
+    refactor = !s.factor_valid
+    if refactor                     # the Hessian is needed anyway: assemble it right away
+        t0 = time_ns()
+        V = total_volume(s.asm, st.mesh, x)
+        stats.t_assembly += (time_ns() - t0) * 1e-9
+        E, V = _hessian!(st, fm, V0, x, V, stats)
+    else
+        E, V = _gradient!(st, fm, V0, x, stats)
+    end
+    have_hessian = refactor         # asm.S holds the Hessian at the current x
+    gnorm = norm(g)
+    it = 0
+    while true
+        res = maximum(abs, g)
+        stats.residual = res
+        if res < opts.gtol
+            stats.iterations = it
+            stats.shift = s.μ
+            return stats
+        end
+        it == opts.maxit && break
+        it += 1
+        fresh = false
+        if refactor || s.chord_count >= opts.chord_max
+            have_hessian || ((E, V) = _hessian!(st, fm, V0, x, V, stats))
+            _factorize!(s, η, x, stats)
+            gnorm = norm(g)
+            refactor = false
+            fresh = true
+        end
+        have_hessian = false
+        _chord_direction!(s, η, stats)
+        if fresh
+            t, E, V = _newton_step!(st, fm, V0, E, stats)
+            t < 1 && (refactor = true)          # far from the solution: stay with Newton
+        else
+            stats.chord_steps += 1
+            s.chord_count += 1
+            ok, E, V = _chord_step!(st, fm, V0, E, V, stats)
+            if !ok                              # x unchanged; Newton step from here
+                refactor = true
+                it -= 1                         # not a step
+                continue
+            end
+        end
+        gn = norm(g)
+        gn > opts.chord_rate * gnorm && (refactor = true)
+        gnorm = gn
+    end
+    error(@sprintf("chord Newton did not converge in %d iterations (‖∇E‖∞ = %.3e)",
+                   opts.maxit, stats.residual))
 end

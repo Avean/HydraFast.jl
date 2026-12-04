@@ -154,7 +154,7 @@ end
     @test nparts(SimState(M3, X3, ψ3; opts=Options(threads=0)).solver.asm) ==
           min(Threads.nthreads(:default), 5)
     # same trajectory with 1 and 4 tasks (small mesh: tasks forced with minfaces)
-    for newton in (:full,)
+    for newton in (:full, :chord)
         opts = Options(newton=newton)
         s1 = SimState(mesh, X2, ψ0; opts=opts)
         s4 = SimState(mesh, X2, ψ0; opts=opts)
