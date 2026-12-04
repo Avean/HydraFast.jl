@@ -18,6 +18,15 @@ using HydraFast, Test, Random
     @test all(v -> 0 <= v <= 1, ψ) && 0 < sum(ψ) < length(ψ)
     @test initial_psi("r", X, tris) ≈ ones(length(tris)) atol = 1e-12
     @test psi_formula("1 + x")(0.0, 0.0, 2.0, 0.0, 0.0) == 3.0
+    # ϕ (\phi), %, √, ∛, Inf; numbers are Float64 (no Int overflow), integer powers stay exact
+    @test initial_psi("ϕ", X, tris) == initial_psi("φ", X, tris)
+    fv(t) = psi_formula(t)(2.5, 0.0, 0.0, 0.0, 0.0)
+    @test fv("θ % 1 + √4 + ∛8") == 4.5
+    @test fv("min(Inf, 2)") == 2.0
+    @test fv("10^20") == 1e20
+    @test fv("2^-1 + 7/2") == 4.0
+    @test fv("true && θ > 1 ? 1 : 0") == 1.0
+    @test fv("θ^2") == 2.5 * 2.5
 end
 
 @testset "ψ from a Julia function" begin
@@ -29,13 +38,14 @@ end
 
 @testset "invalid formulas are rejected before anything runs" begin
     for bad in ["run(`ls`)", "x = 1", "foo(θ)", "θ +", "", "  ", "a.b", "[1, 2]", "θ -> 1",
-                "eval(:(1))", "Base.exit()", "unknown_var + 1", "1; 2", "ccall(:f, Int, ())"]
+                "eval(:(1))", "Base.exit()", "unknown_var + 1", "1; 2", "ccall(:f, Int, ())",
+                "rand(3)", "rand(10^9)"]
         @test_throws ArgumentError psi_formula(bad)
     end
     X, tris = icosphere(1)
     @test_throws ArgumentError initial_psi("1/0", X, tris)       # non-finite values
     @test_throws ArgumentError initial_psi("log(0)", X, tris)
-    @test_throws DomainError initial_psi("sqrt(-1)", X, tris)
+    @test_throws ArgumentError initial_psi("sqrt(-1)", X, tris)  # evaluation errors
 end
 
 @testset "preset file" begin
@@ -103,20 +113,45 @@ end
         @test r.state.ψ == initial_psi(:monopole, s.Nodes, s.Triangles)   # reference face order
     end
 
-    # a saved run: "file" continues from its last snapshot
-    st = SimState(Mesh(X, tris), X, initial_psi(:monopole, X, tris))
-    run = simulate(st, 3, 0.02; schedule=VolumeSchedule(st.V0; V0grad=2.0))
+    # a saved run: "file" continues from its last snapshot like an uninterrupted run (V0 grows
+    # by 0.1 per step and is reset above V0rest + 0.35: resets after steps 2 and 6)
+    m, ψ0 = Mesh(X, tris), initial_psi(:monopole, X, tris)
+    st = SimState(m, X, ψ0)
+    sch = VolumeSchedule(0.95 * st.V0; V0grad=5.0, V0thresh=0.95 * st.V0 + 0.35)
+    full = simulate(SimState(m, X, ψ0), 8, 0.02; schedule=sch)
+    run = simulate(st, 4, 0.02; schedule=sch)
     rp = save_run(joinpath(dir, "run.jld2"), run)
-    last = run.snapshots[end]
-    r = build_state(SimSetup(mesh=rp, psi="file"))
-    @test r.state.x == last.x && r.state.ψ == last.ψ && r.state.t == last.t && r.state.V0 == last.V0
-    @test r.schedule.V0rest == run.schedule.V0rest
+    lst = run.snapshots[end]
+    r = build_state(SimSetup(mesh=rp, psi="file", dt=0.02, V0grad=5.0))
+    @test r.state.x == lst.x && r.state.ψ == lst.ψ && r.state.t == lst.t && r.state.step == 4
+    @test r.state.V0 == st.V0 && r.state.V0_solved == st.V0_solved    # the state after step 4
+    @test r.schedule == sch
     @test occursin("continued", r.info)
-    step!(r.state, r.dt, r.schedule)
-    @test r.state.t ≈ last.t + 0.02
-    r = build_state(SimSetup(mesh=rp, psi="smooth"))              # fresh start on the run's mesh
+    cont = simulate(r.state, 4, 0.02; schedule=r.schedule)
+    @test [s.V0 for s in cont.snapshots[2:end]] == [s.V0 for s in full.snapshots[6:end]]
+    @test any(diff([s.V0 for s in full.snapshots]) .< 0)                 # a reset happened
+    @test isapprox(cont.snapshots[end].x, full.snapshots[end].x; atol=1e-12)
+    @test isapprox(cont.snapshots[end].ψ, full.snapshots[end].ψ; atol=1e-12)
+    @test cont.snapshots[end].step == 8
+    # adaptive run: the continuous sawtooth, also when the last step ends on a reset
+    oa = Options(integrator=:trbdf2, adaptive=true)
+    for tend in (0.13, 0.1)
+        sa = SimState(m, X, ψ0; opts=oa)
+        runa = simulate(sa, tend; schedule=VolumeSchedule(sa.V0; V0grad=5.0), Δt0=0.01)
+        ra = build_state(SimSetup(mesh=save_run(joinpath(dir, "runa.jld2"), runa), psi="file",
+                                  V0grad=5.0, opts=oa))
+        @test ra.state.V0 == sa.V0 && ra.state.V0_solved == sa.V0_solved
+        @test ra.state.t == sa.t
+    end
+    # a run with only its initial snapshot keeps that V0
+    r0 = simulate(SimState(m, X, ψ0), 0, 0.02)
+    @test build_state(SimSetup(mesh=save_run(joinpath(dir, "r0.jld2"), r0), psi="file")).state.V0 ==
+          r0.snapshots[1].V0
+    # fresh start on the run's mesh: the start volume is the rest volume (not the run's)
+    r = build_state(SimSetup(mesh=rp, psi="smooth"))
     @test r.state.x == run.mesh.X0 && r.state.t == 0.0
     @test r.state.ψ == initial_psi(:smooth, X, tris)
+    @test r.schedule.V0rest == r.state.V0 && r.state.V0 != sch.V0rest
 
     # errors
     @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 9"))
@@ -136,6 +171,7 @@ end
     @test (p.η, p.κ0, p.κ1, p.β) == (50.0, 4.0, 50.0, 3.5)
     @test parse_params("σ0=7", p).η == 50.0                    # base values kept
     @test parse_params("") == Params()
+    @test parse_params("η = 50 , β= 3") == parse_params("η=50 β=3")
     @test_throws ArgumentError parse_params("γ=1")
     @test_throws ArgumentError parse_params("η=abc")
     @test_throws ArgumentError parse_params("η")

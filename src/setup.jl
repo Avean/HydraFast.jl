@@ -9,9 +9,10 @@
 "Sandbox module in which ψ formulas are compiled (only whitelisted names can appear in them)."
 module _FormulaSandbox end
 
-const _FORMULA_VARS = (:θ, :theta, :φ, :phi, :x, :y, :z, :r)
-const _FORMULA_CONSTS = (:π, :pi, :ℯ)
-const _FORMULA_FUNCS = (:+, :-, :*, :/, :^, :<, :>, :<=, :>=, :(==), :!=, :≤, :≥, :≠, :!,
+const _FORMULA_VARS = (:θ, :theta, :φ, :ϕ, :phi, :x, :y, :z, :r)
+const _FORMULA_CONSTS = (:π, :pi, :ℯ, :Inf)
+const _FORMULA_FUNCS = (:+, :-, :*, :/, :^, :%, :√, :∛, :<, :>, :<=, :>=, :(==), :!=, :≤, :≥,
+                        :≠, :!,
                         :abs, :sqrt, :cbrt, :exp, :exp2, :log, :log2, :log10, :sin, :cos, :tan,
                         :asin, :acos, :atan, :sinh, :cosh, :tanh, :sinpi, :cospi, :min, :max,
                         :clamp, :ifelse, :sign, :floor, :ceil, :round, :mod, :rem, :hypot,
@@ -50,6 +51,7 @@ function _check_formula(text, ex)
     if h === :call
         f = ex.args[1]
         (f isa Symbol && f in _FORMULA_FUNCS) || _formula_error(text, "unknown function `$f`")
+        f === :rand && length(ex.args) > 1 && _formula_error(text, "`rand()` takes no arguments")
         foreach(a -> _check_formula(text, a), @view ex.args[2:end])
     elseif h === :comparison
         for (i, a) in enumerate(ex.args)
@@ -85,10 +87,11 @@ Base.show(io::IO, p::PsiFormula) = print(io, "PsiFormula(\"", p.text, "\")")
 
 Compile a formula for the nodal value of ψ, e.g. `"θ < π/3 ? 1 : 0"`,
 `"0.5 + 0.5*sin(4φ)"`, `"abs(z) < 0.3"` (`true`/`false` count as 1/0). Variables: the node's
-polar angle `θ` (`theta`, 0 at the north pole), azimuth `φ` (`phi`, −π…π), coordinates `x, y,
-z` and radius `r`; constants `π` (`pi`), `ℯ`. Only arithmetic, comparisons, `a ? b : c`,
-`&&`, `||` and a fixed list of math functions (`sin`, `exp`, `min`, `clamp`, `rand`, …) are
-allowed; anything else throws an `ArgumentError` naming the offending part.
+polar angle `θ` (`theta`, 0 at the north pole), azimuth `φ` (`ϕ`, `phi`, −π…π), coordinates
+`x, y, z` and radius `r`; constants `π` (`pi`), `ℯ`, `Inf`. Only arithmetic (`+ - * / ^ %`, `√`),
+comparisons, `a ? b : c`, `&&`, `||` and a fixed list of math functions (`sin`, `exp`, `min`,
+`clamp`, `rand()`, …) are allowed; anything else throws an `ArgumentError` naming the offending
+part. Numbers are floating point (`10^20` is `1e20`).
 """
 function psi_formula(text::AbstractString)
     s = strip(String(text))
@@ -102,14 +105,27 @@ function psi_formula(text::AbstractString)
     (ex isa Expr && ex.head in (:incomplete, :error, :toplevel)) &&
         _formula_error(s, "syntax error or incomplete expression")
     _check_formula(s, ex)
+    ex = _floatify(ex)
     fex = :((θ, φ, x, y, z) -> begin
         theta = θ
         phi = φ
+        ϕ = φ
         r = sqrt(x * x + y * y + z * z)
         Float64($ex)
     end)
     f = Core.eval(_FormulaSandbox, fex)
     return PsiFormula(s, f)
+end
+
+# Integer literals become Float64 (`10^20` is 1e20, not an Int overflow), except integer
+# exponents, which keep Julia's exact small powers (`c^2` is `c*c`).
+_floatify(ex) = ex
+_floatify(ex::Integer) = ex isa Bool ? ex : Float64(ex)
+function _floatify(ex::Expr)
+    if ex.head === :call && ex.args[1] === :^ && length(ex.args) == 3 && ex.args[3] isa Integer
+        return Expr(:call, :^, _floatify(ex.args[2]), ex.args[3])
+    end
+    return Expr(ex.head, map(_floatify, ex.args)...)
 end
 
 # Face value = mean of f(θ, φ, x, y, z) over the face's nodes (node order as in `tris`, angles
@@ -147,7 +163,13 @@ tris)`.
 function initial_psi(text::AbstractString, X::AbstractMatrix, tris)
     size(X, 2) == 3 || throw(ArgumentError("X must be N×3"))
     p = psi_formula(text)
-    ψ = Base.invokelatest(_face_means_xyz, p.f, X, tris)
+    ψ = try
+        Base.invokelatest(_face_means_xyz, p.f, X, tris)
+    catch e
+        e isa InterruptException && rethrow()
+        msg = first(split(sprint(showerror, e), '\n'))
+        throw(ArgumentError("ψ formula `$(p.text)` cannot be evaluated on this mesh: $msg"))
+    end
     return _check_finite(ψ, "ψ formula `$(p.text)`")
 end
 
@@ -346,7 +368,8 @@ struct _MeshSource
     tris::Vector{Vector{Int}}              # triangles in file order (for the ψ initial conditions)
     ψ::Union{Nothing,Vector{Float64}}      # ψ stored in the file
     start::Union{Nothing,Snapshot}         # run file: last snapshot
-    V0rest::Union{Nothing,Float64}         # run file: rest volume of its schedule
+    sched::Union{Nothing,VolumeSchedule}   # run file: its target-volume schedule
+    V0next::Float64                        # run file: target volume of the step after `start`
 end
 
 const _ICOSPHERE_SPEC = r"^\s*icosphere\s*\(?\s*(\d+)\s*\)?\s*$"i
@@ -361,7 +384,7 @@ function _mesh_source(spec::AbstractString)
         0 <= level <= 7 || throw(ArgumentError("icosphere level must be 0…7, got $level"))
         X, tris = icosphere(level)
         return _MeshSource("icosphere $level", Mesh(X, tris), Matrix{Float64}(X),
-                           [collect(Int, t) for t in tris], nothing, nothing, nothing)
+                           [collect(Int, t) for t in tris], nothing, nothing, nothing, NaN)
     end
     isempty(s) && throw(ArgumentError("no mesh given"))
     isfile(s) || throw(ArgumentError("mesh `$s`: not `icosphere N` and no such file"))
@@ -369,7 +392,7 @@ function _mesh_source(spec::AbstractString)
     name = basename(s)
     if ext == ".off"
         X, tris = read_off(s)
-        return _MeshSource(name, Mesh(X, tris), X, tris, nothing, nothing, nothing)
+        return _MeshSource(name, Mesh(X, tris), X, tris, nothing, nothing, nothing, NaN)
     elseif ext == ".jld2"
         if _is_run_file(s)
             run = load_run(s)
@@ -379,7 +402,7 @@ function _mesh_source(spec::AbstractString)
                     for (k, t) in enumerate(mesh.tris)]
             last = run.snapshots[end]
             return _MeshSource(name, mesh, x_to_nodes(mesh.X0), tris, copy(last.ψ), last,
-                               run.schedule.V0rest)
+                               run.schedule, _V0_after(run, last))
         end
         sp = try
             load_ic(s)
@@ -389,9 +412,22 @@ function _mesh_source(spec::AbstractString)
                                 "nor a HydraFast run file"))
         end
         mesh, X, ψ = mesh_from_spheroid(sp)
-        return _MeshSource(name, mesh, X, sp.Triangles, ψ, nothing, nothing)
+        return _MeshSource(name, mesh, X, sp.Triangles, ψ, nothing, nothing, NaN)
     end
     throw(ArgumentError("mesh `$name`: unknown file type (expected .off or .jld2)"))
+end
+
+# Target volume of the step after snapshot `s` of `run`. A snapshot stores the V0 its `x` was
+# solved with; after that step the state's V0 had moved on by the run's schedule (fixed steps:
+# `next_V0`; adaptive steps: the continuous sawtooth of `adaptive_step!` with the default
+# `stage_V0 = :start`). A snapshot without a step (the initial state) keeps its V0.
+function _V0_after(run::Run, s::Snapshot)
+    h = s.stats.dt
+    h > 0 || return s.V0
+    sch = run.schedule
+    run.opts.adaptive || return next_V0(sch, s.V0, h)
+    V = s.V0 + h * sch.V0grad
+    return sch.V0grad > 0 && V >= sch.V0thresh - 1e-9 * max(1.0, abs(sch.V0thresh)) ? sch.V0rest : V
 end
 
 _builtin_name(s::AbstractString) = (n = lowercase(lstrip(strip(s), ':'));
@@ -404,18 +440,30 @@ Create the [`SimState`](@ref) (reference configuration and initial ψ), the time
 [`VolumeSchedule`](@ref) described by `setup`; `info` is a one-line description
 (`"IC_Even81.jld2: 81 nodes, 158 faces, ψ monopole"`). Throws an `ArgumentError` with a readable
 message for an invalid setup.
+
+The schedule is `VolumeSchedule(state.V0; V0grad=setup.V0grad)`: the rest volume is the start
+volume `1.5·V(reference)`, also for a fresh start on the mesh of a saved run. Only `psi = "file"`
+with a saved run continues that run: the state is the one after its last step (positions, ψ,
+t, step number and the target volume of the next step, as in an uninterrupted run), and the
+schedule keeps the run's rest and threshold volumes with `setup.V0grad`.
 """
 function build_state(s::SimSetup)
     (isfinite(s.dt) && s.dt > 0) || throw(ArgumentError("Δt must be a positive number"))
     isfinite(s.V0grad) || throw(ArgumentError("V0 growth must be a finite number"))
     src = _mesh_source(s.mesh)
     psi = strip(s.psi)
+    sched = nothing
     if lowercase(psi) == "file"
         src.ψ === nothing && throw(ArgumentError("ψ = file: $(src.label) stores no ψ"))
         if src.start !== nothing
+            # continue the saved run: the state as it was after its last step
             snap = src.start
-            st = SimState(src.mesh, snap.x, snap.ψ; params=s.params, opts=s.opts, V0=snap.V0,
+            st = SimState(src.mesh, snap.x, snap.ψ; params=s.params, opts=s.opts, V0=src.V0next,
                           t=snap.t)
+            st.V0_solved = snap.V0
+            st.step = snap.step
+            sch = src.sched
+            sched = VolumeSchedule(sch.V0rest; V0grad=s.V0grad, V0thresh=sch.V0thresh)
             what = "continued from t = $(snap.t)"
         else
             st = SimState(src.mesh, src.X, src.ψ; params=s.params, opts=s.opts)
@@ -427,8 +475,7 @@ function build_state(s::SimSetup)
         st = SimState(src.mesh, src.X, ψ; params=s.params, opts=s.opts)
         what = b === nothing ? "ψ = $psi" : "ψ $b"
     end
-    V0rest = something(src.V0rest, st.V0)
-    sched = VolumeSchedule(V0rest; V0grad=s.V0grad)
+    sched === nothing && (sched = VolumeSchedule(st.V0; V0grad=s.V0grad))
     info = "$(src.label): $(nnodes(src.mesh)) nodes, $(ntris(src.mesh)) faces, $what"
     return (state=st, dt=s.dt, schedule=sched, info=info)
 end
@@ -450,13 +497,13 @@ _fmt_num(x::Float64) = isinteger(x) && abs(x) < 1e15 ? string(Int(x)) : string(x
 """
     parse_params(text, base=Params()) -> Params
 
-Model constants from text such as `"η=100 κ0=5 β=4"` (separated by spaces, commas or
-semicolons; ASCII names `eta`, `kappa0`/`k0`, `kappa1`/`k1`, `sigma0`/`s0`, `alpha`, `beta` work
-too). Constants not mentioned keep their value from `base`.
+Model constants from text such as `"η=100 κ0=5 β=4"` or `"η = 100, β = 4"` (separated by
+spaces, commas or semicolons; ASCII names `eta`, `kappa0`/`k0`, `kappa1`/`k1`, `sigma0`/`s0`,
+`alpha`, `beta` work too). Constants not mentioned keep their value from `base`.
 """
 function parse_params(text::AbstractString, base::Params=Params())
     vals = Dict{Symbol,Float64}(k => getfield(base, k) for k in fieldnames(Params))
-    for tok in split(strip(text), r"[\s,;]+"; keepempty=false)
+    for tok in split(strip(replace(text, r"\s*=\s*" => "=")), r"[\s,;]+"; keepempty=false)
         kv = split(tok, '='; limit=2)
         length(kv) == 2 || throw(ArgumentError("model constants: expected `name=value`, got `$tok`"))
         key = get(_PARAM_ALIASES, lowercase(strip(kv[1])), nothing)
