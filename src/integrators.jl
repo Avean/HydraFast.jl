@@ -89,6 +89,7 @@ All stages of a step use the target volume `state.V0` at the start of the step; 
 for every integrator.
 """
 function step!(st::SimState, Δt::Real, sched::VolumeSchedule, ws::Union{Nothing,IntegratorWork}=nothing)
+    Δt > 0 || throw(ArgumentError("Δt must be positive, got $Δt"))
     integ = st.opts.integrator
     integ === :euler && return step_euler!(st, Float64(Δt), sched)
     w = ws === nothing ? IntegratorWork(st) : ws
@@ -344,10 +345,10 @@ end
 _reset_level(s::VolumeSchedule) = s.V0thresh - 1e-12 * max(1.0, abs(s.V0thresh))
 
 # Truncate the step `h` to the distance `rem` to the next stop: land exactly on the stop if
-# h ≥ 0.99·rem (stretching by at most 1 %), halve the distance if 0.5·rem < h < 0.99·rem
-# (avoids a sliver step), else keep h. Returns (h, lands_on_stop).
-function _truncate_step(h::Float64, rem::Float64)
-    h >= 0.99 * rem && return rem, true
+# h ≥ 0.99·rem and rem ≤ hmax (stretching by at most 1 %, never beyond hmax = dtmax), halve
+# the distance if 0.5·rem < h (avoids a sliver step), else keep h. Returns (h, lands_on_stop).
+function _truncate_step(h::Float64, rem::Float64, hmax::Float64=Inf)
+    h >= 0.99 * rem && rem <= hmax && return rem, true
     h > 0.5 * rem && return 0.5 * rem, false
     return h, false
 end
@@ -431,7 +432,7 @@ function adaptive_step!(st::SimState, Δt::Real, sched::VolumeSchedule; tstop::R
     active = false
     while true
         hctl = h                                   # step proposed by the controller
-        h, hit = _truncate_step(hctl, rem)
+        h, hit = _truncate_step(hctl, rem, opts.dtmax)
         if stage_V0 === :start
             V0γ = V01 = V0
         else
@@ -453,7 +454,7 @@ function adaptive_step!(st::SimState, Δt::Real, sched::VolumeSchedule; tstop::R
     if hit
         tr = st.t + τ
         tol = 1e-12 * max(1.0, abs(tstop))
-        if tr < tstop - tol
+        if !isfinite(tstop) || tr < tstop - tol
             st.t = tr
             reset = true
         else

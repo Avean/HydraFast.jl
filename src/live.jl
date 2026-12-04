@@ -300,6 +300,7 @@ end
 function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_steps::Int,
                      t_end::Float64, callback, logerrors::Bool)
     st = r.state
+    ws = IntegratorWork(st)            # integrator work vectors, reused for every step
     try
         step0 = st.step
         rec = record_every
@@ -348,7 +349,7 @@ function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_st
             # 3. one step
             manual = ctl.pending > 0
             manual && (ctl.pending -= 1)
-            stats = step!(st, r.Δt, r.schedule)
+            stats = step!(st, r.Δt, r.schedule, ws)
             @atomic r.steps += 1
             unpublished += 1
             snap = nothing

@@ -70,11 +70,39 @@ run  = simulate(st, 20, 0.2; schedule=VolumeSchedule(st.V0))
 | `volume` | `:penalty` | `:penalty` (η/2 (V0−V)²) or `:constraint` (exact V = V0) |
 | `volume_formula` | `:signed` | `:signed` or `:legacy_abs` (reference Σ\|det\|/6) |
 | `newton` | `:full` | `:full` or `:chord` (keep the factorisation across iterations/steps) |
-| `elements` | `:ad` | `:ad` (ForwardDiff) or `:analytic` (hand-derived derivatives) |
+| `elements` | `:analytic` | `:analytic` (hand-derived derivatives) or `:ad` (ForwardDiff, test oracle) |
 | `threads` | `1` | assembly tasks; `0` = all threads of the default pool |
 | `gtol` | `1e-8` | stop when ‖∇E‖∞ < gtol (reference criterion) |
 
 Model constants are in `Params()` (η = 100, κ0 = 5, κ1 = 50, σ0 = 20, α = 1, β = 5).
+
+## GUI viewer
+
+The viewer is a package extension on GLMakie (the core package does not load it). Start Julia
+with one interactive thread for the GUI and the rest for the solver:
+
+```
+julia --project=examples -e 'using Pkg; Pkg.instantiate()'
+julia --project=examples -t 7,1 examples/live_viewer.jl 5        # icosphere level 5 (10 242 nodes)
+julia --project=examples examples/replay.jl out/run.jld2 --mp4 out/run.mp4
+julia --project=examples -t 7,1 examples/gui_selfcheck.jl 5 10   # unattended check, ~2 min
+```
+
+In code (note: GLMakie also exports `Mesh`, so write `HydraFast.Mesh` after `using GLMakie`):
+
+```julia
+using HydraFast, GLMakie
+X, tris = icosphere(5)
+st = SimState(HydraFast.Mesh(X, tris), X, initial_psi(:monopole, X, tris); opts=Options(threads=0))
+v = viewer(st, 0.02; record_every=10)   # live: mouse/keys rotate, Space pause, S step, R reset
+wait(v)
+replay("out/run.jld2")                  # or replay(run::Run): time slider, PNG, MP4
+```
+
+Keys: ←/→ azimuth, ↑/↓ elevation, +/− zoom, `R` reset view, `Space` pause/resume, `S` single
+step when paused. The overlay shows t, step, Δt, V0, V, Newton iterations, ms per step and the
+frame time. Headless control of a live run: `start_live`, `latest_snapshot`, `send_command!`,
+`stop_live!`, `live_status`, `live_history`, `live_run`.
 
 ## Reference comparison
 

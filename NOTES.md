@@ -13,8 +13,8 @@ No git remote is configured, so the "push" step of CLAUDE.md is skipped (commits
 | M1 core, legacy-exact | done |
 | M2 threads, chord Newton | – |
 | M3 Heun, TR-BDF2, adaptive Δt | done |
-| M4 GUI viewer | – |
-| M5 analytic element derivatives | – |
+| M4 GUI viewer | done (needs visual check) |
+| M5 analytic element derivatives | done |
 | M6 model fixes behind flags | – |
 
 ## M1 — core, legacy-exact (done)
@@ -89,13 +89,88 @@ is only first order in the V0 forcing: rtol 1e-3 → 25 steps, 5 rejected, 63 so
 With `stage_V0 = :stage` (V0 at the stage times): 10 steps, 0 rejected, 23 solves, error 2.1e-3.
 The default is kept at `:start` (see "Open questions for the user").
 
+Independent verification (separate agent): all M3 criteria PASS; orders and sanity values
+recomputed with an independent implementation (TR-BDF2 by fixed-point iteration on ψ, without
+`StageFaces`; difference ≤ 5e-11); Hosea–Shampine coefficients checked from the order conditions;
+legacy Euler path bitwise unchanged. Fixed after verification: `adaptive_step!` with the default
+`tstop = Inf` set `t = Inf` on a step cut at a V0 reset; the snap-to-stop rule could exceed dtmax
+by 1 %; `step!` accepted Δt ≤ 0 (regression tests in `test/test_integrators_edge.jl`).
+
 Open points from M3
-- A Newton failure (maxit) inside an adaptive stage throws instead of shrinking Δt.
-- The Heun reference dominates `test_integrators.jl` time and is sensitive to machine load.
+- A Newton failure (maxit) inside an adaptive stage throws instead of shrinking Δt (TASK §6:
+  reduce Δt if Newton needs > 15 iterations; harmless with the default dtmax = 0.5, ≈ 6 its/step).
+- `step!`/`adaptive_step!` called directly only set `StepStats.clamp_active`; the warning is
+  logged by `simulate`.
+- After a `dtmin` failure the V0 reset/re-equilibration done at the start of `adaptive_step!`
+  is not undone.
+- The Heun reference dominates `test_integrators.jl` time (≈ 30 s) and is sensitive to load.
+- The error estimate is unfiltered (fine here: not stiff; would matter for Phase 3).
+
+## M4 — GLMakie viewer (done; visual check pending)
+
+Live runner (`src/live.jl`): solver task on the default pool (`Threads.@spawn :default`),
+immutable snapshots published by an atomic pointer store into a "latest" slot (old frames are
+dropped; the solver never waits), commands GUI → solver through an unbounded Channel drained
+between steps (`:pause`, `:resume`, `:toggle`, `:step [n]`, `:speed`, `:rtf`, `:stop`), solver
+errors captured and rethrown by `stop_live!`/`wait`, optional decimated history for the time
+slider. Viewer (`ext/HydraFastGLMakieExt.jl`): P0 colours with 3 own vertices per face, buffers
+updated in place on GLMakie's 60 FPS tick, overlay (t, step, Δt, V0, V, Newton its, ms/step,
+frame time/FPS), keyboard camera, buttons/sliders, PNG screenshot, MP4 recording (frames dropped
+rather than blocking), replay with time slider. On Windows, while a viewer is open, the render
+thread gets above-normal priority and the timer resolution is set to 1 ms (`timeBeginPeriod`;
+keywords `boost_priority`, `hires_timer`; undone on close).
+
+Thread layout with `julia -t 7,1` (Julia 1.11.4): main thread tid 1 is the `:interactive` thread,
+`nthreads(:default) = 7`, solver task always on a `:default` thread (verified by the self-check).
+
+Frame intervals, `icosphere(5)` (10 242 nodes), camera spinning 45°/s, unattended self-check
+(`examples/gui_selfcheck.jl`, 19/19 checks), target 16.7 ms:
+
+| phase | frames | mean | p50 | p95 | p99 | max | > 33 ms |
+|---|---|---|---|---|---|---|---|
+| solver paused | 299 | 16.67 | 17.0 | 18.0 | 18.0 | 24.1 | 0 |
+| solver running (≈ 200 ms/step) | 517 | 19.36 | 17.0 | 60.9 | 75.8 | 118 | 28 |
+| recording MP4 while running | 148 | 19.0 | 16.9 | 18.2 | 104 | 127 | 6 |
+| replay playback | 179 | 16.67 | 17.0 | 18.0 | 18.1 | 19.0 | 0 |
+
+The remaining stalls (≈ 5 % of frames while the solver runs) are GC pauses: in Julia 1.11 a
+`ccall` is not GC-safe, so a GC triggered while the solver is inside CHOLMOD waits for the
+factorisation, and the GUI thread waits at a safepoint. Mitigations: fewer allocations per step
+(M2) and an optional `GC.gc(false)` before the factorisation (tested in a scratch script:
+frames > 33 ms 18–21 → 2–7 per 10 s). The GUI does not slow the solver (200 vs 217–230 ms/step
+standalone at that time; measured with M1 solver while other jobs ran).
+
+## M5 — analytic element derivatives (done)
+
+`AnalyticElements` (`Options(elements=:analytic)`, now the default): ∇W, ∇²W through the metric
+entries (W quadratic in g, g quadratic in the edges), pulled back to the nodes with 3×3 blocks;
+∇V by cross products, ∇²V by skew blocks. W and V are bit-identical to the AD path; Hessians are
+exactly symmetric. ForwardDiff stays the oracle (`test/test_analytic.jl`): ≤ 1e-13 relative for
+well-shaped reference triangles (≈ eps·cond(g0) for slivers, same for both backends);
+equilibrium solves give the same iteration counts, shapes equal to 1e-15 after Kabsch alignment,
+ψ to 2e-16; the reference trajectories pass with `:analytic`.
+
+Timings (i7-9700K, 1 thread, `bench/elements_bench.jl`, other jobs running, minima of 3 runs):
+
+| | AD | analytic | speed-up |
+|---|---|---|---|
+| `element_hess` | 296 ns | 46 ns | 6.5× |
+| `volume_hess` | 82 ns | 26 ns | 3.2× |
+| `assemble!`, 10 242 nodes | 10.47 ms | 3.03 ms | **3.46×** |
+| `assemble!`, 40 962 nodes | 44.18 ms | 13.59 ms | **3.25×** |
+| `assemble_gradient!`, 10 242 nodes | 1.02 ms | 0.45 ms | 2.3× |
+| first `assemble!` (compile) | 4.0 s | 0.7 s | |
+
+The analytic `assemble!` is dominated by the scatter (62–78 ns/face) and the always-zero rank-one
+term for `LinearFaces`; skipping that term and a 9-block position map reach 1.95 / 8.7 ms
+(≈ 5× vs AD) in a prototype (left to the assembly owner).
 
 ## Needs manual check on the user's PC
 
-(none yet)
+- GUI viewer (`julia --project=examples -t 7,1 examples/live_viewer.jl 5`): look and layout of the
+  panel, colour bar and overlay (also on HiDPI), feel of mouse rotate/pan/zoom, clicking the
+  buttons/menu/toggles by hand, smoothness while the solver runs (frame time is shown in the
+  overlay), PNG/MP4 quality (`examples/gui_selfcheck.jl` writes them to `out/gui_selfcheck/`).
 
 ## Open questions for the user
 

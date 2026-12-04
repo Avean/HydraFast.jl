@@ -64,7 +64,8 @@ Equilibrium solver
 - `chord_rate = 0.5` — refactor when ‖g_{k+1}‖/‖g_k‖ exceeds this.
 - `gtol = 1e-8` — stop when ‖∇E‖∞ < gtol (reference criterion).
 - `maxit = 200` — maximum Newton iterations per solve.
-- `elements = :ad` — element derivatives by ForwardDiff (`:ad`) or hand-derived (`:analytic`).
+- `elements = :analytic` — hand-derived element derivatives (`:analytic`, default) or ForwardDiff
+  (`:ad`, reference implementation and test oracle); results agree to round-off.
 - `threads = 1` — number of assembly tasks (1 = serial; 0 = `Threads.nthreads(:default)`).
 - `verbose = false` — print per-step information.
 """
@@ -84,7 +85,7 @@ Base.@kwdef struct Options
     chord_rate::Float64 = 0.5
     gtol::Float64 = 1e-8
     maxit::Int = 200
-    elements::Symbol = :ad
+    elements::Symbol = :analytic
     threads::Int = 1
     verbose::Bool = false
     function Options(integrator, adaptive, rtol, atol, dtmax, dtmin, clamp, source, volume,

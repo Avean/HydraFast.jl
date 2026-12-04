@@ -55,3 +55,17 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
   re-equilibrated for V0rest before the next step (`reequilibrate = true`). Snapshots of
   adaptive runs are taken at every step or exactly at the `saveat` times (steps are truncated to
   hit them).
+
+## Element derivatives (M5)
+
+- `Options(elements=:analytic)` (default): hand-derived element gradient and Hessian instead of
+  ForwardDiff. Same model; results agree with the AD backend (`elements=:ad`) to round-off (shapes
+  1e-15 after rigid alignment, ψ 2e-16, same Newton iteration counts). At a triangle with
+  det(x1,x2,x3) = ±0 exactly, the `AbsVolume` Hessian uses the same sign as its gradient
+  (ForwardDiff's nested-dual Hessian is inconsistent there).
+
+## GUI (M4)
+
+- The viewer is a package extension (`using GLMakie` loads it); the core package and the tests
+  do not load GLMakie. On Windows the open viewer raises the render thread priority and requests
+  1 ms timer resolution (both undone on close; keywords `boost_priority`, `hires_timer`).

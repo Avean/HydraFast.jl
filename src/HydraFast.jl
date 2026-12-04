@@ -48,6 +48,7 @@ export adaptive_step!, IntegratorWork
 # io and live runner
 export save_run, load_run, export_spheroid, export_simulation
 export LiveRunner, start_live, latest_snapshot, send_command!, stop_live!
+export live_status, live_error, isrunning, live_history, live_run
 export viewer, replay
 
 """
