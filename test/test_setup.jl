@@ -1,0 +1,142 @@
+# Simulation setup from plain values (GUI setup panel): ψ formulas, presets, mesh sources.
+using HydraFast, Test, Random
+
+@testset "ψ formulas equal the built-in initial conditions" begin
+    X, tris = icosphere(3)
+    for (name, f) in PSI_BUILTINS
+        name == "random" && continue
+        @test initial_psi(f, X, tris) == initial_psi(Symbol(name), X, tris)
+    end
+    Random.seed!(7)
+    a = initial_psi(:random, X, tris)
+    Random.seed!(7)
+    @test initial_psi("rand()", X, tris) == a
+    # aliases, Bool results, x/y/z, comparison chains
+    @test initial_psi("theta < pi/2", X, tris) == initial_psi(:monopole, X, tris)
+    @test initial_psi("z > 0 ? 1.0 : 0.0", X, tris) == initial_psi("z > 0", X, tris)
+    ψ = initial_psi("0.25 < θ < 1 && abs(φ) <= π", X, tris)
+    @test all(v -> 0 <= v <= 1, ψ) && 0 < sum(ψ) < length(ψ)
+    @test initial_psi("r", X, tris) ≈ ones(length(tris)) atol = 1e-12
+    @test psi_formula("1 + x")(0.0, 0.0, 2.0, 0.0, 0.0) == 3.0
+end
+
+@testset "ψ from a Julia function" begin
+    X, tris = icosphere(2)
+    @test initial_psi((θ, φ) -> θ < π / 2 ? 1 : 0, X, tris) == initial_psi(:monopole, X, tris)
+    @test initial_psi((θ, φ, x, y, z) -> z > 0, X, tris) == initial_psi("z > 0", X, tris)
+    @test_throws ArgumentError initial_psi(() -> 1.0, X, tris)
+end
+
+@testset "invalid formulas are rejected before anything runs" begin
+    for bad in ["run(`ls`)", "x = 1", "foo(θ)", "θ +", "", "  ", "a.b", "[1, 2]", "θ -> 1",
+                "eval(:(1))", "Base.exit()", "unknown_var + 1", "1; 2", "ccall(:f, Int, ())"]
+        @test_throws ArgumentError psi_formula(bad)
+    end
+    X, tris = icosphere(1)
+    @test_throws ArgumentError initial_psi("1/0", X, tris)       # non-finite values
+    @test_throws ArgumentError initial_psi("log(0)", X, tris)
+    @test_throws DomainError initial_psi("sqrt(-1)", X, tris)
+end
+
+@testset "preset file" begin
+    dir = mktempdir()
+    p = joinpath(dir, "presets.txt")
+    @test read_psi_presets(p) == Pair{String,String}[]               # missing file
+    write(p, "# my initial conditions\n\nband = abs(z) < 0.3\ncap = θ < 0.5 # small cap\n")
+    @test read_psi_presets(p) == ["band" => "abs(z) < 0.3", "cap" => "θ < 0.5"]
+    save_psi_preset(p, "stripes", "0.5 + 0.5*sin(4φ)")
+    save_psi_preset(p, "band", "abs(z) < 0.2")                      # replace in place
+    pr = read_psi_presets(p)
+    @test first.(pr) == ["band", "cap", "stripes"]
+    @test pr[1].second == "abs(z) < 0.2"
+    @test startswith(readlines(p)[1], "# my initial conditions")     # comments kept
+    @test_throws ArgumentError save_psi_preset(p, "monopole", "θ < 1")   # built-in name
+    @test_throws ArgumentError save_psi_preset(p, "a=b", "θ < 1")
+    @test_throws ArgumentError save_psi_preset(p, "x", "foo(θ)")         # invalid formula
+    @test first.(read_psi_presets(p)) == ["band", "cap", "stripes"]
+    write(p, "broken line\n")
+    @test_throws ArgumentError read_psi_presets(p)
+end
+
+# minimal OFF writer (0-based faces)
+function _write_off(path, X, tris)
+    open(path, "w") do io
+        println(io, "OFF")
+        println(io, size(X, 1), " ", length(tris), " 0")
+        for i in axes(X, 1)
+            println(io, X[i, 1], " ", X[i, 2], " ", X[i, 3])
+        end
+        for t in tris
+            println(io, "3 ", t[1] - 1, " ", t[2] - 1, " ", t[3] - 1)
+        end
+    end
+    return path
+end
+
+@testset "build_state: mesh sources and ψ" begin
+    r = build_state(SimSetup(mesh="icosphere 2", psi="dimple", dt=0.05, V0grad=1.0))
+    X, tris = icosphere(2)
+    @test r.state.mesh.N == 162 && r.dt == 0.05
+    @test r.state.ψ == initial_psi(:dimple, X, tris)
+    @test r.state.x == nodes_to_x(X)
+    @test r.schedule.V0grad == 1.0 && r.schedule.V0rest == r.state.V0
+    @test r.state.V0 ≈ 1.5 * total_volume(SignedVolume(), r.state.mesh, r.state.mesh.X0)
+    @test occursin("162 nodes", r.info)
+    @test build_state(SimSetup(mesh="Icosphere(1)", psi=":monopole")).state.mesh.N == 42
+    # options and constants are passed through
+    o = Options(newton=:chord, integrator=:trbdf2)
+    r = build_state(SimSetup(mesh="icosphere 1", opts=o, params=Params(σ0=10.0)))
+    @test r.state.opts === o && r.state.params.σ0 == 10.0
+
+    dir = mktempdir()
+    off = _write_off(joinpath(dir, "sphere.off"), X, tris)
+    r = build_state(SimSetup(mesh=off, psi="cosine"))
+    @test r.state.ψ == initial_psi(:cosine, X, tris) && occursin("sphere.off", r.info)
+    @test_throws ArgumentError build_state(SimSetup(mesh=off, psi="file"))   # no ψ in an OFF
+
+    sample = joinpath(DATADIR, "ic_sample_Even81.jld2")
+    if isfile(sample)
+        s = load_ic(sample)
+        r = build_state(SimSetup(mesh=sample, psi="file"))
+        @test r.state.ψ == s.Psivals && r.state.x == nodes_to_x(s.Nodes)
+        r = build_state(SimSetup(mesh=sample, psi="monopole"))
+        @test r.state.ψ == initial_psi(:monopole, s.Nodes, s.Triangles)   # reference face order
+    end
+
+    # a saved run: "file" continues from its last snapshot
+    st = SimState(Mesh(X, tris), X, initial_psi(:monopole, X, tris))
+    run = simulate(st, 3, 0.02; schedule=VolumeSchedule(st.V0; V0grad=2.0))
+    rp = save_run(joinpath(dir, "run.jld2"), run)
+    last = run.snapshots[end]
+    r = build_state(SimSetup(mesh=rp, psi="file"))
+    @test r.state.x == last.x && r.state.ψ == last.ψ && r.state.t == last.t && r.state.V0 == last.V0
+    @test r.schedule.V0rest == run.schedule.V0rest
+    @test occursin("continued", r.info)
+    step!(r.state, r.dt, r.schedule)
+    @test r.state.t ≈ last.t + 0.02
+    r = build_state(SimSetup(mesh=rp, psi="smooth"))              # fresh start on the run's mesh
+    @test r.state.x == run.mesh.X0 && r.state.t == 0.0
+    @test r.state.ψ == initial_psi(:smooth, X, tris)
+
+    # errors
+    @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 9"))
+    @test_throws ArgumentError build_state(SimSetup(mesh=joinpath(dir, "missing.off")))
+    @test_throws ArgumentError build_state(SimSetup(mesh=""))
+    @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", psi="file"))
+    @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", psi="monopol"))
+    @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", dt=0.0))
+    @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", V0grad=NaN))
+    write(joinpath(dir, "x.txt"), "x")
+    @test_throws ArgumentError build_state(SimSetup(mesh=joinpath(dir, "x.txt")))
+end
+
+@testset "model constants as text" begin
+    @test parse_params(params_text(Params())) == Params()
+    p = parse_params("eta=50, κ0=4; beta=3.5")
+    @test (p.η, p.κ0, p.κ1, p.β) == (50.0, 4.0, 50.0, 3.5)
+    @test parse_params("σ0=7", p).η == 50.0                    # base values kept
+    @test parse_params("") == Params()
+    @test_throws ArgumentError parse_params("γ=1")
+    @test_throws ArgumentError parse_params("η=abc")
+    @test_throws ArgumentError parse_params("η")
+end
