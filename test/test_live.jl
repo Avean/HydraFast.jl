@@ -138,6 +138,7 @@ end
     # recorded steps 0,2,4,6,8 → thinned to 0,4,8 → record_every 4 → 12
     @test [s.step for s in h] == [0, 4, 8, 12]
     @test r.nhistory == 4
+    @test r.record_every == 4
     @test HydraFast.live_history(r, 2).step == 4
     run = HydraFast.live_run(r)
     @test run isa Run

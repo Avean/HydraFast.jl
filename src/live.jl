@@ -25,7 +25,8 @@ history, see [`live_history`](@ref)) and control it with [`send_command!`](@ref)
 Read-only status (all atomic, safe to read from any thread): [`live_status`](@ref)
 (`:starting`, `:running`, `:paused`, `:finished`, `:stopped`, `:failed`), [`live_error`](@ref),
 `runner.steps` (steps done by this runner), `runner.published` (number of published snapshots),
-`runner.paused`, `runner.steps_per_publish`, `runner.rtf` (current settings).
+`runner.paused`, `runner.steps_per_publish`, `runner.rtf`, `runner.record_every` (current
+settings), `runner.nhistory` (number of recorded snapshots).
 """
 mutable struct LiveRunner{S<:SimState}
     const state::S
@@ -44,6 +45,7 @@ mutable struct LiveRunner{S<:SimState}
     @atomic paused::Bool
     @atomic steps_per_publish::Int
     @atomic rtf::Float64
+    @atomic record_every::Int
     task::Union{Nothing,Task}
 end
 
@@ -97,7 +99,7 @@ function start_live(st::SimState, Δt::Real; schedule::VolumeSchedule=VolumeSche
     max_history >= 2 || throw(ArgumentError("max_history must be ≥ 2"))
     r = LiveRunner(st, Float64(Δt), schedule, Channel{Pair{Symbol,Any}}(Inf), Snapshot[],
                    ReentrantLock(), Int(max_history), nothing, :starting, nothing, 0, 0, 0,
-                   paused, Int(steps_per_publish), Float64(rtf), nothing)
+                   paused, Int(steps_per_publish), Float64(rtf), Int(record_every), nothing)
     ctl = _LiveControl(paused, Int(steps_per_publish), Float64(rtf), 0, false, 0.0, 0.0)
     r.task = Threads.@spawn :default _live_loop!(r, ctl, Int(record_every), Int(max_steps),
                                                  Float64(t_end), callback, logerrors)
@@ -252,6 +254,7 @@ function _record!(r::LiveRunner, snap::Snapshot, rec::Int)
         if length(r.history) > r.max_history
             keepat!(r.history, 1:2:length(r.history))
             rec *= 2
+            @atomic r.record_every = rec
         end
         @atomic r.nhistory = length(r.history)
     finally
@@ -301,8 +304,8 @@ function _live_loop!(r::LiveRunner, ctl::_LiveControl, record_every::Int, max_st
         step0 = st.step
         rec = record_every
         snap = Snapshot(st)
-        _publish!(r, snap)
         rec > 0 && (rec = _record!(r, snap, rec))
+        _publish!(r, snap)
         unpublished = 0                # steps since the last publish
         stats = StepStats()
         _reanchor!(ctl, st)
