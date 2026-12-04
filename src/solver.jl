@@ -45,9 +45,11 @@ mutable struct EquilibriumSolver{A<:Assembler,F}
     g::Vector{Float64}     # full gradient ∇E
 end
 
-function EquilibriumSolver(mesh::Mesh, opts::Options)
-    asm = Assembler(mesh; backend=element_backend(opts), vformula=volume_formula(opts),
-                    ntasks=nthreads_assembly(opts))
+EquilibriumSolver(mesh::Mesh, opts::Options) =
+    EquilibriumSolver(Assembler(mesh; backend=element_backend(opts), vformula=volume_formula(opts),
+                                ntasks=nthreads_assembly(opts)))
+
+function EquilibriumSolver(asm::Assembler)
     S = asm.S
     n = size(S, 1)
     # symbolic analysis once, on an SPD matrix with the final sparsity pattern
@@ -120,8 +122,12 @@ reference_target_volume(mesh::Mesh, opts::Options=Options()) =
 `Σ_k G_k(W_k(x)) + η/2 (V0 − V(x))²`.
 """
 function total_energy(st::SimState, fm::FaceModel, V0::Real, x::AbstractVector=st.x)
-    EG = stretch_energy(fm, st.mesh, x)
-    V = total_volume(st.solver.asm, st.mesh, x)
+    if x isa AbstractVector{Float64}
+        EG, V = energy_volume(st.solver.asm, st.mesh, fm, x)
+    else                                    # generic element type (e.g. dual numbers)
+        EG = stretch_energy(fm, st.mesh, x)
+        V = total_volume(st.solver.asm.vformula, st.mesh, x)
+    end
     return EG + st.params.η / 2 * (V0 - V)^2
 end
 
