@@ -60,7 +60,8 @@ Model choices (M6; defaults = legacy)
 Equilibrium solver
 - `newton = :full` — `:full` (refactor every iteration) or `:chord` (modified Newton,
   keep the factorisation across iterations and time steps).
-- `chord_max = 8` — refactor after this many chord iterations.
+- `chord_max = 8` — refactor after this many chord iterations within one solve since the last
+  factorisation (one factorisation can serve many solves and time steps).
 - `chord_rate = 0.5` — refactor when ‖g_{k+1}‖/‖g_k‖ exceeds this.
 - `gtol = 1e-8` — stop when ‖∇E‖∞ < gtol (reference criterion).
 - `maxit = 200` — maximum Newton iterations per solve.

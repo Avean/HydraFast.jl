@@ -97,8 +97,8 @@ legacy Euler path bitwise unchanged. Fixed after verification: `adaptive_step!` 
 by 1 %; `step!` accepted Δt ≤ 0 (regression tests in `test/test_integrators_edge.jl`).
 
 Open points from M3
-- A Newton failure (maxit) inside an adaptive stage throws instead of shrinking Δt (TASK §6:
-  reduce Δt if Newton needs > 15 iterations; harmless with the default dtmax = 0.5, ≈ 6 its/step).
+- (Fixed after M6) A Newton failure (maxit) inside an adaptive stage now rejects the attempt and
+  retries with Δt/2; more than 15 Newton steps in a stage halves the next Δt (TASK §6).
 - `step!`/`adaptive_step!` called directly only set `StepStats.clamp_active`; the warning is
   logged by `simulate`.
 - After a `dtmin` failure the V0 reset/re-equilibration done at the start of `adaptive_step!`
@@ -224,6 +224,13 @@ Open points from M2
   overlay), PNG/MP4 quality (`examples/gui_selfcheck.jl` writes them to `out/gui_selfcheck/`).
 
 ## Open questions for the user
+
+- Default equilibrium solver: keep `newton = :full` (current default, the path verified in M1)
+  or switch to `newton = :chord`? Chord Newton meets the 10 242-node target (51–65 vs
+  161–185 ms/step), stops at the same ‖∇E‖∞ < 1e-8, passes all reference tests (Track A ran the
+  whole suite with `:chord` as the default: only an assertion specific to full Newton failed), and
+  differs from full Newton by ≈ 1e-10 in positions. Since it changes results at that level, the
+  default was left unchanged.
 
 - Adaptive TR-BDF2 with a V0 sawtooth (`V0grad > 0`): should the stages use V0 at the stage
   times (`stage_V0 = :stage`, second order, ≈ 3× fewer solves for 25× smaller error in the

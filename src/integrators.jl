@@ -139,11 +139,13 @@ mutable struct _StepAcc
     t_assembly::Float64
     t_factor::Float64
     t_solve::Float64
+    newton_max::Int      # most Newton steps (fresh factorisation) in one solve of the attempt
 end
-_StepAcc() = _StepAcc(0, 0, 0, 0.0, 0.0, 0.0)
+_StepAcc() = _StepAcc(0, 0, 0, 0.0, 0.0, 0.0, 0)
 
 function _add!(acc::_StepAcc, s::SolveStats)
     acc.newton_its += s.iterations
+    acc.newton_max = max(acc.newton_max, s.iterations - s.chord_steps)
     acc.factorizations += s.factorizations
     acc.solves += 1
     acc.t_assembly += s.t_assembly
@@ -223,6 +225,7 @@ const _TRB_E3 = (2 - sqrt(2)) / 3
 const _FAC_SAFETY = 0.9
 const _FAC_MAX = 5.0
 const _FAC_MIN = 0.2
+const _NEWTON_MAX_STAGE = 15   # TASK.md §6: reduce Δt if a stage needs more Newton steps
 
 # Implicit stage ψ_k = a_k + b_k·W_k(x): minimise Σ G_k(W_k) + volume term (StageFaces).
 # With σ0 = 0 the stage is decoupled (b = 0, ψ = a): plain equilibrium.
@@ -372,6 +375,11 @@ size is `Δt·min(5, max(0.2, 0.9·err^(−1/3)))` (no growth right after a reje
 `dtmax`. An error is thrown if the error control needs `Δt < dtmin` (the state is then restored
 to the start of the step).
 
+Newton (TASK.md §6): if a stage solve does not converge ([`NewtonConvergenceError`](@ref)), the
+attempt is rejected and retried with `Δt/2` (the kept factorisation is discarded); if a stage
+needed more than 15 Newton steps with a fresh factorisation (chord steps not counted), the step
+is accepted but the next one is at most `Δt/2`.
+
 Stops: the step is truncated so that it ends exactly at `tstop` (`state.t` is then set to
 `tstop`) or at the next V0 reset (see below), whichever comes first. To avoid sliver steps, a
 step of at least 99 % of the distance to the stop is stretched onto it, and a step between 50 %
@@ -439,13 +447,28 @@ function adaptive_step!(st::SimState, Δt::Real, sched::VolumeSchedule; tstop::R
             V0γ = V0 + TRBDF2_γ * h * grad
             V01 = V0 + h * grad
         end
-        active = _trbdf2_attempt!(st, h, V0γ, V01, ws, acc, true)
-        err = _trbdf2_error(st, ws, h)
-        err <= 1 && break
+        acc.newton_max = 0
+        converged = true
+        try
+            active = _trbdf2_attempt!(st, h, V0γ, V01, ws, acc, true)
+        catch e
+            e isa NewtonConvergenceError || rethrow()
+            converged = false                      # a stage did not converge: retry with Δt/2
+        end
+        if converged
+            err = _trbdf2_error(st, ws, h)
+            err <= 1 && break
+        end
         copyto!(st.x, ws.x0)                       # reject: restore and shrink
         copyto!(st.ψ, ws.ψ0)
         rejected += 1
-        h *= isfinite(err) ? max(_FAC_MIN, _FAC_SAFETY * err^(-1 / 3)) : _FAC_MIN
+        if converged
+            h *= isfinite(err) ? max(_FAC_MIN, _FAC_SAFETY * err^(-1 / 3)) : _FAC_MIN
+        else
+            invalidate_factorization!(st)          # factorisation from a failed iteration
+            err = Inf
+            h /= 2
+        end
         h < opts.dtmin && error(@sprintf("adaptive TR-BDF2: Δt = %.3e < dtmin = %.3e at t = %.6g (error norm %.3g)",
                                          h, opts.dtmin, st.t, err))
     end
@@ -473,5 +496,8 @@ function adaptive_step!(st::SimState, Δt::Real, sched::VolumeSchedule; tstop::R
     hnext = h * fac
     h < hctl && (hnext = max(hnext, hctl))         # truncated step: keep the controller's size
     hnext = min(hnext, opts.dtmax)
+    # TASK.md §6: a stage needing more than 15 Newton steps signals strong coupling (the stage
+    # energy can become indefinite): reduce Δt
+    acc.newton_max > _NEWTON_MAX_STAGE && (hnext = min(hnext, h / 2))
     return _stepstats(acc, h, t0; rejected=rejected, clamp_active=active), hnext
 end

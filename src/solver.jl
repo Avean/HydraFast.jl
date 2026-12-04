@@ -61,6 +61,17 @@ Base.@kwdef mutable struct SolveStats
     chord_steps::Int = 0
 end
 
+"""
+    NewtonConvergenceError(msg)
+
+Thrown by [`solve_equilibrium!`](@ref) when the Newton iteration does not reach the tolerance
+in `opts.maxit` iterations. The adaptive integrator catches it and retries with a smaller Δt.
+"""
+struct NewtonConvergenceError <: Exception
+    msg::String
+end
+Base.showerror(io::IO, e::NewtonConvergenceError) = print(io, "NewtonConvergenceError: ", e.msg)
+
 # Safety factor on the estimated negative curvature of the rigid modes.
 const _SHIFT_RIGID = 1.5
 
@@ -468,8 +479,8 @@ function _newton_penalty!(st::SimState, fm::FaceModel, V0::Float64, opts::Option
         @. dx = u - γ * s.FgV
         _linesearch!(st, fm, V0, E, g, dx, xt, stats)
     end
-    error(@sprintf("Newton did not converge in %d iterations (‖∇E‖∞ = %.3e)",
-                   opts.maxit, stats.residual))
+    throw(NewtonConvergenceError(@sprintf("Newton did not converge in %d iterations (‖∇E‖∞ = %.3e)",
+                   opts.maxit, stats.residual)))
 end
 
 # Armijo backtracking with a round-off allowance (near the minimum E changes by ~eps·|E|):
@@ -640,8 +651,8 @@ function _chord_penalty!(st::SimState, fm::FaceModel, V0::Float64, opts::Options
         gn > opts.chord_rate * gnorm && (refactor = true)
         gnorm = gn
     end
-    error(@sprintf("chord Newton did not converge in %d iterations (‖∇E‖∞ = %.3e)",
-                   opts.maxit, stats.residual))
+    throw(NewtonConvergenceError(@sprintf("chord Newton did not converge in %d iterations (‖∇E‖∞ = %.3e)",
+                   opts.maxit, stats.residual)))
 end
 
 # ---------------------------------------------------------------------------------------------
@@ -821,6 +832,6 @@ function _solve_constraint!(st::SimState, fm::FaceModel, V0::Float64, opts::Opti
         gnorm = gn
     end
     st.p = p
-    error(@sprintf("constrained Newton did not converge in %d iterations (‖r‖∞ = %.3e, V − V0 = %.3e)",
-                   opts.maxit, stats.residual, V - V0))
+    throw(NewtonConvergenceError(@sprintf("constrained Newton did not converge in %d iterations (‖r‖∞ = %.3e, V − V0 = %.3e)",
+                   opts.maxit, stats.residual, V - V0)))
 end

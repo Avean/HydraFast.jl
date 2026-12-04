@@ -97,6 +97,11 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
   re-equilibrated for V0rest before the next step (`reequilibrate = true`). Snapshots of
   adaptive runs are taken at every step or exactly at the `saveat` times (steps are truncated to
   hit them).
+- Adaptive runs and Newton (TASK.md §6): a stage solve that does not converge in `maxit`
+  iterations (`NewtonConvergenceError`) rejects the attempt and retries it with Δt/2; a stage
+  that needed more than 15 Newton steps with a fresh factorisation limits the next Δt to half
+  the current one. Fixed-step runs are not changed (a non-converged solve throws
+  `NewtonConvergenceError`, previously an `ErrorException`).
 
 ## Element derivatives (M5)
 
