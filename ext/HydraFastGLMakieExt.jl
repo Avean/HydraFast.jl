@@ -17,7 +17,9 @@ module HydraFastGLMakieExt
 using HydraFast
 using HydraFast: LiveRunner, Snapshot, Run, Mesh, SimState, VolumeSchedule, StepStats,
                  latest_snapshot, send_command!, start_live, stop_live!, live_status, live_error,
-                 live_history, live_run, isrunning, save_run, load_run
+                 live_history, live_run, isrunning, save_run, load_run, SimSetup, build_state,
+                 PSI_BUILTINS, read_psi_presets, save_psi_preset, parse_params, params_text,
+                 Options, Params, nnodes, ntris, psi_formula, psi_ic_formula
 using GLMakie
 using GLMakie: Makie
 using Printf
@@ -120,15 +122,70 @@ function _finish!(rec::Recorder)
 end
 
 # ---------------------------------------------------------------------------------------------
+# New run from the setup panel: the state is built in a background task while the current run
+# continues; then the current run is stopped, the new one started, and the window switches to it
+# once its first snapshot is there. All steps are polled from the tick handler (main thread), so
+# the GUI never waits for the solver.
+mutable struct _Restart
+    setup::SimSetup                      # the setup of the new run (Reset: unchanged)
+    builder::Task                        # builds (state, dt, schedule, info) on the default pool
+    phase::Symbol                        # :building, :stopping, :starting
+    built::Any                           # result of the builder
+    runner::Union{Nothing,LiveRunner}    # the new runner (phase :starting)
+    paused::Bool                         # keep the new run paused
+end
+
+# Widgets of the setup panel (left column, live mode).
+struct _SetupUI
+    mesh_menu::Menu
+    mesh_path::Textbox
+    psi_menu::Menu
+    formula::Textbox
+    preset_name::Textbox
+    save::Button
+    dt::Textbox
+    V0grad::Textbox
+    integrator::Menu
+    adaptive::Toggle
+    newton::Menu
+    volume::Menu
+    source::Menu
+    start::Button
+    reset::Button
+    # initial ψ builder (level + perturbation → formula field)
+    b_level::Textbox
+    b_amp::Textbox
+    b_kind::Menu
+    b_theta::Textbox
+    b_phi::Textbox
+    b_width::Textbox
+    b_mode::Textbox
+    b_use::Button
+    # model constants (η, κ0, κ1, σ0, α, β): used by new runs, "Apply now" changes the running one
+    consts::Vector{Textbox}
+    apply::Button
+end
+
+# Target-volume controls of the run panel (live mode).
+mutable struct _VolumeUI
+    osc::Toggle
+    V0::Slider
+    V0label::Label
+    rate::Slider
+    ratelabel::Label
+    vref::Float64                        # volume of the reference configuration
+    updating::Bool                       # set while the widgets follow the runner (no commands)
+end
 
 """
     HydraViewer
 
 Handle returned by `viewer`/`replay`. Fields of interest: `fig`, `screen`, `scene` (the 3D scene),
-`runner` (live mode) or `run` (replay mode), `current` (displayed snapshot). Functions of the
-extension (get the module with `Base.get_extension(HydraFast, :HydraFastGLMakieExt)`):
-`screenshot`, `record_start!`, `record_stop!`, `export_mp4`, `set_autorotate!`, `show_index!`,
-`frame_stats`, `reset_frame_stats!`, `close`, `wait`, `isopen`.
+`runner` (live mode) or `run` (replay mode), `current` (displayed snapshot), `setup` (live mode:
+the [`SimSetup`](@ref) of the current run, as far as known). Functions of the extension (get the
+module with `Base.get_extension(HydraFast, :HydraFastGLMakieExt)`): `screenshot`,
+`record_start!`, `record_stop!`, `export_mp4`, `set_autorotate!`, `show_index!`, `restart!`,
+`restart_pending`, `frame_stats`, `reset_frame_stats!`, `close`, `wait`, `isopen`.
 """
 mutable struct HydraViewer
     fig::Figure
@@ -186,6 +243,26 @@ mutable struct HydraViewer
     closed::Bool
     boosted::Bool                        # raised the main thread's priority (Windows)
     hires::Bool                          # requested a 1 ms timer period (Windows)
+    # plots (replaced when a run on another mesh starts)
+    fontsize::Float64
+    meshplot::Any
+    edgeplot::Any
+    textplot::Any
+    # setup panel and new runs (live mode)
+    setup::SimSetup
+    info::Observable{String}             # one-line description of the current run
+    live_kw::NamedTuple                  # start_live keywords reused for new runs
+    restart::Union{Nothing,_Restart}
+    presets_file::String
+    mesh_dirs::Vector{String}
+    sui::Union{Nothing,_SetupUI}
+    speedlabel::Any
+    vui::Union{Nothing,_VolumeUI}
+    snap0::Union{Nothing,Snapshot}       # first snapshot of the current run (Reset)
+    # 3D axes
+    show_axes::Observable{Bool}
+    axplots::Vector{Any}
+    axL::Float64                         # half-length of the axes (0: not built)
 end
 
 Base.show(io::IO, v::HydraViewer) =
@@ -197,36 +274,58 @@ Base.isopen(v::HydraViewer) = !v.closed && isopen(v.screen)
 # public entry points
 
 """
+    viewer(setup::SimSetup; kwargs...) -> HydraViewer
     viewer(state::SimState, Δt; schedule=VolumeSchedule(state.V0), paused=false, record_every=10,
            steps_per_publish=1, rtf=Inf, max_steps, t_end, callback, kwargs...) -> HydraViewer
     viewer(runner::LiveRunner; kwargs...) -> HydraViewer
     viewer(run::Run; kwargs...)  = replay(run; kwargs...)
 
-Open the live viewer. The first form starts a [`LiveRunner`](@ref) (owned by the viewer: it is
-stopped when the window closes); the solver runs on the default thread pool while the window
-renders on the main thread. Viewer keywords:
+Open the live viewer. The first two forms start a [`LiveRunner`](@ref) (owned by the viewer: it
+is stopped when the window closes); the solver runs on the default thread pool while the window
+renders on the main thread. `viewer(setup)` builds the state with [`build_state`](@ref) and
+takes the same keywords as the second form. Viewer keywords:
 `colormap=:viridis`, `colorrange=(0, 1)` (fixed range; toggle "auto range" in the GUI),
-`autorange=false`, `edges=false`, `size=(1400, 900)`, `framerate=60`, `vsync=false`,
+`autorange=false`, `edges=false`, `size` (default `(1700, 950)` with the setup panel,
+`(1400, 900)` without), `framerate=60`, `vsync=false`,
 `outdir="out"` (screenshots, videos, saved runs), `title`, `focus=true`,
 `boost_priority=true` (Windows: raise the main/render thread to above-normal priority while a
 viewer is open, so busy solver/BLAS threads cannot delay frames), `hires_timer=true` (Windows:
 1 ms timer period while a viewer is open, for an even frame pace).
 
+Setup panel (left column, live mode; `setup_panel=false` hides it): choose the mesh, the
+initial ψ (built-in, saved formula, ψ stored in the file, or a typed formula, see
+[`psi_formula`](@ref)), Δt, V0 growth, integrator, adaptive Δt, Newton variant, volume and
+source model and the model constants, then "Start new run" (see [`restart!`](@ref)). Keywords:
+`setup` (values shown in the panel; default: from `state`), `mesh_dirs` (folders whose `.off`
+and `.jld2` files are offered as meshes; default `\$HYDRA_REPO/meshes`, `\$HYDRA_REPO/data`
+and `outdir`), `presets_file` (named ψ formulas, see [`read_psi_presets`](@ref); default
+`<outdir>/initial_conditions.txt`). A new run keeps `record_every`, `steps_per_publish`,
+`max_steps`, `t_end`, `callback` and the current speed.
+
 Controls: mouse drag rotates, right-drag pans, wheel zooms; ←/→ azimuth, ↑/↓ elevation
 (5° per press, smooth while held), +/− zoom, `R` reset view, `Space` pause/resume, `S` single
-step (when paused), `E` mesh edges, `P` screenshot.
+step (when paused), `E` mesh edges, `P` screenshot (keys are ignored while a text field or a
+menu of the setup panel has the focus).
 """
+function HydraFast.viewer(setup::SimSetup; kwargs...)
+    b = build_state(setup)
+    return HydraFast.viewer(b.state, b.dt; schedule=b.schedule, setup=setup, info=b.info, kwargs...)
+end
+
 function HydraFast.viewer(st::SimState, Δt::Real; schedule::VolumeSchedule=VolumeSchedule(st.V0),
                           paused::Bool=false, record_every::Integer=10,
                           steps_per_publish::Integer=1, rtf::Real=Inf,
                           max_steps::Integer=typemax(Int), t_end::Real=Inf, callback=nothing,
-                          kwargs...)
+                          setup::Union{Nothing,SimSetup}=nothing, kwargs...)
     # start paused so the first frame shows the initial state; resume once the window is up
     r = start_live(st, Δt; schedule=schedule, paused=true, record_every=record_every,
                    steps_per_publish=steps_per_publish, rtf=rtf, max_steps=max_steps,
                    t_end=t_end, callback=callback)
+    live_kw = (record_every=Int(record_every), steps_per_publish=Int(steps_per_publish),
+               max_steps=Int(max_steps), t_end=Float64(t_end), callback=callback)
+    setup = something(setup, _default_setup(st, Δt, schedule))
     v = try
-        HydraFast.viewer(r; owns_runner=true, kwargs...)
+        HydraFast.viewer(r; owns_runner=true, live_kw=live_kw, setup=setup, kwargs...)
     catch
         stop_live!(r; rethrow=false)
         rethrow()
@@ -235,7 +334,8 @@ function HydraFast.viewer(st::SimState, Δt::Real; schedule::VolumeSchedule=Volu
     return v
 end
 
-function HydraFast.viewer(r::LiveRunner; owns_runner::Bool=false, timeout::Real=120.0, kwargs...)
+function HydraFast.viewer(r::LiveRunner; owns_runner::Bool=false, timeout::Real=120.0,
+                          live_kw=nothing, setup=nothing, kwargs...)
     _check_threads()
     t0 = time()
     while latest_snapshot(r) === nothing
@@ -243,10 +343,26 @@ function HydraFast.viewer(r::LiveRunner; owns_runner::Bool=false, timeout::Real=
         time() - t0 > timeout && error("no snapshot from the live runner after $(timeout) s")
         sleep(0.01)
     end
+    live_kw = something(live_kw, (record_every=Int(r.record_every),
+                                  steps_per_publish=Int(r.steps_per_publish),
+                                  max_steps=typemax(Int), t_end=Inf, callback=nothing))
+    setup = something(setup, _default_setup(r.state, r.Δt, r.schedule))
     v = _build_viewer(r.state.mesh, latest_snapshot(r); mode=:live, runner=r,
-                      owns_runner=owns_runner, kwargs...)
+                      owns_runner=owns_runner, live_kw=live_kw, setup=setup, kwargs...)
     return v
 end
+
+# Panel values for a state that was not built from a SimSetup: icosphere level if the node count
+# matches one, otherwise the default mesh.
+function _default_setup(st::SimState, Δt, schedule::VolumeSchedule)
+    N = nnodes(st.mesh)
+    k = findfirst(l -> 10 * 4^l + 2 == N, 0:7)
+    mesh = k === nothing ? SimSetup().mesh : "icosphere $(k - 1)"
+    return SimSetup(mesh=mesh, dt=Float64(Δt), V0grad=schedule.V0grad, params=st.params,
+                    opts=st.opts)
+end
+
+_state_info(mesh::Mesh) = "$(nnodes(mesh)) nodes, $(ntris(mesh)) faces"
 
 HydraFast.viewer(run::Run; kwargs...) = HydraFast.replay(run; kwargs...)
 
@@ -259,7 +375,8 @@ for `viewer`.
 """
 function HydraFast.replay(run::Run; kwargs...)
     isempty(run.snapshots) && throw(ArgumentError("the run has no snapshots"))
-    return _build_viewer(run.mesh, run.snapshots[end]; mode=:replay, run=run, kwargs...)
+    return _build_viewer(run.mesh, run.snapshots[end]; mode=:replay, run=run,
+                         setup_panel=false, kwargs...)
 end
 
 HydraFast.replay(path::AbstractString; kwargs...) = HydraFast.replay(load_run(path); kwargs...)
@@ -354,14 +471,29 @@ function _home_camera(snap::Snapshot)
     return (eye, Vec3d(0, 0, 0), Vec3d(0, 0, 1))
 end
 
+function _default_mesh_dirs(outdir::AbstractString)
+    dirs = String[]
+    repo = get(ENV, "HYDRA_REPO", "")
+    if !isempty(repo)
+        push!(dirs, joinpath(repo, "meshes"), joinpath(repo, "data"))
+    end
+    push!(dirs, String(outdir))
+    return dirs
+end
+
 function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
                        owns_runner::Bool=false, run=nothing, colormap::Symbol=:viridis,
                        colorrange=(0.0, 1.0), autorange::Bool=false, edges::Bool=false,
-                       size=(1400, 900), framerate::Real=60, vsync::Bool=false,
+                       size=nothing, framerate::Real=60, vsync::Bool=false,
                        outdir::AbstractString="out", title::AbstractString="",
                        focus::Bool=true, fontsize::Real=14, boost_priority::Bool=true,
-                       hires_timer::Bool=true)
+                       hires_timer::Bool=true, setup::Union{Nothing,SimSetup}=nothing,
+                       info::AbstractString="", live_kw::NamedTuple=NamedTuple(),
+                       setup_panel::Bool=true, presets_file=nothing, mesh_dirs=nothing,
+                       axes::Bool=true)
     M = length(mesh.tris)
+    with_setup = setup_panel && mode === :live
+    size = something(size, with_setup ? (1700, 950) : (1400, 900))
     fig = Figure(; size=size, fontsize=fontsize)
     camfun = sc -> Makie.Camera3D(sc; CAMERA_KW...)
     ls = LScene(fig[1, 1]; show_axis=false, scenekw=(camera=camfun,))
@@ -370,7 +502,6 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
 
     pos = Observable(Vector{Point3f}(undef, 3M))
     col = Observable(zeros(Float32, 3M))
-    faces = [GB.GLTriangleFace(3k - 2, 3k - 1, 3k) for k in 1:M]
     cmap = Observable(colormap)
     crange_fixed = (Float32(colorrange[1]), Float32(colorrange[2]))
     crange = Observable(crange_fixed)
@@ -378,6 +509,9 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
     edgepos = Observable(Vector{Point3f}(undef, 2length(eds)))
     show_edges = Observable(edges)
     overlay = Observable("")
+    infotext = isempty(info) ? _state_info(mesh) : String(info)
+    presets = presets_file === nothing ? joinpath(outdir, "initial_conditions.txt") : String(presets_file)
+    dirs = mesh_dirs === nothing ? _default_mesh_dirs(outdir) : String.(collect(mesh_dirs))
 
     v = HydraViewer(fig, nothing, ls, scene, cam, mesh, eds, pos, col, edgepos, show_edges, cmap,
                     crange, Observable(autorange), crange_fixed, overlay, mode, runner,
@@ -385,21 +519,20 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
                     10.0, 1.0, nothing, UInt64(0), zeros(FRAME_RING), 0, 0, Float64[], false,
                     UInt64(0), 0, UInt64(0), NaN, 0.0, Dict{Keyboard.Button,Float64}(),
                     zeros(3), 0.0, _home_camera(snap), String(outdir), nothing, "", UInt64(0),
-                    false, false, false)
+                    false, false, false,
+                    Float64(fontsize), nothing, nothing, nothing,
+                    something(setup, SimSetup()), Observable(infotext), live_kw, nothing,
+                    presets, dirs, nothing, nothing, nothing, snap, Observable(axes), Any[], 0.0)
     _fill_geometry!(v, snap)
     _fill_edges!(v, snap, false)
+    _add_plots!(v)
+    axes && _build_axes!(v, _extent(snap)[3])
 
-    mesh!(scene, pos, faces; color=col, colormap=cmap, colorrange=crange, shading=true,
-          diffuse=Vec3f(0.75), specular=Vec3f(0.15), shininess=16f0)
-    linesegments!(scene, edgepos; color=(:black, 0.6), linewidth=0.6, visible=show_edges,
-                  depth_shift=-1f-4)
-    text!(scene, lift(vp -> Point2f(12, Makie.widths(vp)[2] - 10), scene, scene.viewport);
-          text=overlay, space=:pixel, align=(:left, :top), fontsize=fontsize, color=:black,
-          overdraw=true)
     Colorbar(fig[1, 2]; colormap=cmap, limits=crange, label="ψ", labelrotation=0, width=14,
              height=Relative(0.6), tellheight=false, valign=:center)
     _build_panel!(v, fig[1, 3])
     _build_timebar!(v, fig[2, 1:3])
+    with_setup && _build_setup_panel!(v, fig[1, 0])
     colgap!(fig.layout, 12)
 
     Makie.update_cam!(scene, cam, v.home...)
@@ -420,6 +553,44 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
     # One full collection now (loading GLMakie and compiling leave a large heap): otherwise the
     # first full GC hits a few seconds later as a ~0.5 s freeze of the running display.
     GC.gc(true)
+    return v
+end
+
+# The 3D plots of the current mesh (exploded P0 mesh, edges) and the overlay text (added last so
+# it is drawn on top).
+function _add_plots!(v::HydraViewer)
+    M = length(v.mesh.tris)
+    faces = [GB.GLTriangleFace(3k - 2, 3k - 1, 3k) for k in 1:M]
+    scene = v.scene
+    v.meshplot = mesh!(scene, v.pos, faces; color=v.col, colormap=v.colormap,
+                       colorrange=v.colorrange, shading=true, diffuse=Vec3f(0.75),
+                       specular=Vec3f(0.15), shininess=16f0)
+    v.edgeplot = linesegments!(scene, v.edgepos; color=(:black, 0.6), linewidth=0.6,
+                               visible=v.show_edges, depth_shift=-1f-4)
+    v.textplot = text!(scene, lift(vp -> Point2f(12, Makie.widths(vp)[2] - 10), scene,
+                                   scene.viewport);
+                       text=v.overlay, space=:pixel, align=(:left, :top), fontsize=v.fontsize,
+                       color=:black, overdraw=true)
+    return v
+end
+
+# Switch the display to another mesh (main thread): new buffers and plots, home camera.
+function _set_mesh!(v::HydraViewer, mesh::Mesh, snap::Snapshot)
+    for p in (v.meshplot, v.edgeplot, v.textplot)
+        p === nothing || delete!(v.scene, p)
+    end
+    M = length(mesh.tris)
+    v.mesh = mesh
+    v.pos = Observable(Vector{Point3f}(undef, 3M))
+    v.col = Observable(zeros(Float32, 3M))
+    v.edges = _unique_edges(mesh)
+    v.edgepos = Observable(Vector{Point3f}(undef, 2length(v.edges)))
+    v.current = nothing
+    _fill_geometry!(v, snap)
+    _fill_edges!(v, snap, false)
+    _add_plots!(v)
+    v.home = _home_camera(snap)
+    _reset_view!(v)
     return v
 end
 
@@ -453,24 +624,26 @@ function _build_panel!(v::HydraViewer, pos)
     Label(g[nextrow(), 1], v.mode === :live ? "HydraFast · live" : "HydraFast · replay";
           font=:bold, fontsize=16, halign=:left)
     if v.mode === :live
-        r = v.runner
+        # the closures read `v.runner` (not a captured runner): a new run replaces it
         bplay, bstep = _button_pair(g, nextrow(), "Pause", "Step")
         v.playbutton = bplay
         on(bplay.clicks) do _
-            send_command!(r, :toggle)
+            send_command!(v.runner, :toggle)
         end
         on(bstep.clicks) do _
-            r.paused ? send_command!(r, :step) : _message!(v, "pause first (Space)")
+            v.runner.paused ? send_command!(v.runner, :step) : _message!(v, "pause first (Space)")
         end
         Label(g[nextrow(), 1], "speed (simulated time per second)"; halign=:left)
-        idx0 = something(findfirst(==(r.rtf), RTF_VALUES), length(RTF_VALUES))
+        idx0 = something(findfirst(==(v.runner.rtf), RTF_VALUES), length(RTF_VALUES))
         sl = Slider(g[nextrow(), 1]; range=1:length(RTF_VALUES), startvalue=idx0)
-        speedlabel = Label(g[nextrow(), 1], _rtf_text(RTF_VALUES[idx0], r.Δt); halign=:left)
+        speedlabel = Label(g[nextrow(), 1], _rtf_text(RTF_VALUES[idx0], v.runner.Δt); halign=:left)
+        v.speedlabel = speedlabel
         on(sl.value) do i
             val = RTF_VALUES[i]
-            send_command!(r, :rtf, val)
-            speedlabel.text[] = _rtf_text(val, r.Δt)
+            send_command!(v.runner, :rtf, val)
+            speedlabel.text[] = _rtf_text(val, v.runner.Δt)
         end
+        _build_volume_panel!(v, g, nextrow)
     else
         bplay = _button(g[nextrow(), 1], "Play")
         v.playbutton = bplay
@@ -494,6 +667,11 @@ function _build_panel!(v::HydraViewer, pos)
     end
     tedge = _toggle_row(g, nextrow(), v.show_edges[], "mesh edges (E)")
     _sync!(v.show_edges, tedge.active)
+    taxes = _toggle_row(g, nextrow(), v.show_axes[], "3D axes (A)")
+    _sync!(v.show_axes, taxes.active)
+    on(v.show_axes) do on_
+        on_ && v.current !== nothing && _check_axes!(v, _extent(v.current)[3])
+    end
     on(v.show_edges) do on_
         on_ && v.current !== nothing && _fill_edges!(v, v.current)
     end
@@ -544,6 +722,7 @@ function _build_panel!(v::HydraViewer, pos)
                 p = joinpath(v.outdir, "run_" * _stamp() * ".jld2")
                 mkpath(v.outdir)
                 save_run(p, live_run(v.runner))
+                _refresh_mesh_menu!(v)      # offer the saved run as a start for new runs
                 _message!(v, "saved " * p)
             end
         end
@@ -557,8 +736,8 @@ function _build_panel!(v::HydraViewer, pos)
         end
     end
     help = v.mode === :live ?
-        "mouse: drag rotate, right-drag pan, wheel zoom\n←/→ azimuth, ↑/↓ elevation, +/− zoom\nR reset view, Space pause, S step\nE edges, P screenshot" :
-        "mouse: drag rotate, right-drag pan, wheel zoom\n←/→ azimuth, ↑/↓ elevation, +/− zoom\nR reset view, Space play/stop\nE edges, P screenshot"
+        "mouse: drag rotate, right-drag pan, wheel zoom\n←/→ azimuth, ↑/↓ elevation, +/− zoom\nR reset view, Space pause, S step\nE edges, A axes, P screenshot" :
+        "mouse: drag rotate, right-drag pan, wheel zoom\n←/→ azimuth, ↑/↓ elevation, +/− zoom\nR reset view, Space play/stop\nE edges, A axes, P screenshot"
     Label(g[nextrow(), 1], help; halign=:left, justification=:left, fontsize=12,
           color=:gray30, tellwidth=false)
     rowgap!(g, 8)
@@ -577,7 +756,7 @@ function _build_timebar!(v::HydraViewer, pos)
     Label(g[1, 1], "time"; halign=:left)
     sl = Slider(g[1, 2]; range=1:max(v.nsnap, 2), startvalue=v.nsnap)
     v.slider = sl
-    Label(g[1, 3], v.slider_label; halign=:left, width=260)
+    Label(g[1, 3], v.slider_label; halign=:left, width=340)
     if v.mode === :live
         blive = Button(g[1, 4]; label="Live")
         on(blive.clicks) do _
@@ -599,6 +778,561 @@ function _build_timebar!(v::HydraViewer, pos)
     end
     _update_slider_label!(v)
     return g
+end
+
+# ---------------------------------------------------------------------------------------------
+# setup panel (live mode, left column): new run, initial ψ builder, model constants
+
+const SETUP_FONTSIZE = 12
+const SETUP_LABEL_W = 60
+const SETUP_FIELD_W = 82
+const SETUP_FULL_W = 2SETUP_FIELD_W + SETUP_LABEL_W + 12       # spans columns 2:4
+const SETUP_PAD = (5, 5, 3, 3)
+const CONST_NAMES = (:η, :κ0, :κ1, :σ0, :α, :β)
+const PERTURBATION_MENU = [("none", :none), ("random noise", :noise),
+                           ("Gaussian bump at (θ0, φ0)", :bump), ("cap around (θ0, φ0)", :cap),
+                           ("Legendre P_mode(cos θ)", :legendre),
+                           ("azimuthal sinᵐθ·cos(m(φ−φ0))", :azimuthal)]
+
+_fmt_num(x::Real) = (y = Float64(x); isinteger(y) && abs(y) < 1e15 ? string(Int(y)) : string(y))
+_fmt_count(n::Integer) = replace(string(n), r"(?<=\d)(?=(\d{3})+$)" => " ")
+_short_path(p) = basename(dirname(p)) * "/" * basename(p)
+
+# Mesh menu: icospheres, then the .off/.jld2 files of `mesh_dirs`, plus the current setup's file
+# if it is none of these. Entries are (label, spec) with spec as in `SimSetup.mesh`.
+function _mesh_options(v::HydraViewer)
+    opts = Tuple{String,String}[("icosphere $k · $(_fmt_count(10 * 4^k + 2)) nodes", "icosphere $k")
+                                for k in 1:6]
+    for d in v.mesh_dirs
+        isdir(d) || continue
+        for f in sort(readdir(d))
+            lowercase(splitext(f)[2]) in (".off", ".jld2") || continue
+            p = joinpath(d, f)
+            push!(opts, (_short_path(p), p))
+        end
+    end
+    cur = v.setup.mesh
+    if !any(o -> o[2] == cur, opts) && isfile(cur)
+        pushfirst!(opts, (_short_path(cur), cur))
+    end
+    return opts
+end
+
+function _refresh_mesh_menu!(v::HydraViewer)
+    v.sui === nothing && return
+    v.sui.mesh_menu.options[] = _mesh_options(v)
+    return
+end
+
+# ψ menu: built-ins, presets from the preset file, ψ stored in the mesh file. Entries are
+# (label, text for the formula field).
+function _psi_options(v::HydraViewer)
+    opts = Tuple{String,String}[(n, f) for (n, f) in PSI_BUILTINS]
+    presets = try
+        read_psi_presets(v.presets_file)
+    catch e
+        _message!(v, "preset file: " * first(split(sprint(showerror, e), '\n')))
+        Pair{String,String}[]
+    end
+    for (n, f) in presets
+        push!(opts, ("$n (saved)", f))
+    end
+    push!(opts, ("ψ stored in the mesh file", "file"))
+    return opts
+end
+
+_slabel(pos, text) = Label(pos, text; halign=:left, fontsize=SETUP_FONTSIZE, tellwidth=false)
+_stitle(pos, text) = Label(pos, text; halign=:left, font=:bold, fontsize=14, tellwidth=false)
+
+function _smenu(pos, options, default; width=SETUP_FULL_W)
+    labels = [o isa Tuple ? o[1] : o for o in options]
+    d = default in labels ? default : labels[1]
+    return Menu(pos; options=options, default=d, fontsize=SETUP_FONTSIZE, width=width,
+                halign=:left, textpadding=SETUP_PAD, prompt="(typed formula)")
+end
+
+_stextbox(pos, text; width=SETUP_FIELD_W, kw...) =
+    Textbox(pos; stored_string=String(text), width=width, fontsize=SETUP_FONTSIZE, halign=:left,
+            textpadding=SETUP_PAD, kw...)
+
+_sbutton(pos, label) = Button(pos; label=label, fontsize=SETUP_FONTSIZE, tellwidth=false,
+                              width=Relative(1), padding=(6, 6, 4, 4))
+
+function _build_setup_panel!(v::HydraViewer, pos)
+    s = v.setup
+    o0 = s.opts
+    g = GridLayout(pos; tellheight=false, valign=:top, width=2SETUP_LABEL_W + 2SETUP_FIELD_W + 18)
+    row = Ref(0)
+    nextrow() = (row[] += 1)
+    # --- new run ---
+    _stitle(g[nextrow(), 1:4], "New run")
+    r = nextrow()
+    _slabel(g[r, 1], "mesh")
+    mopts = _mesh_options(v)
+    k = findfirst(o -> o[2] == s.mesh, mopts)
+    mmenu = _smenu(g[r, 2:4], mopts, k === nothing ? mopts[1][1] : mopts[k][1])
+    mpath = Textbox(g[nextrow(), 1:4]; placeholder="or a file path (.off, .jld2)",
+                    width=SETUP_FULL_W + SETUP_LABEL_W + 6, fontsize=SETUP_FONTSIZE,
+                    halign=:left, textpadding=SETUP_PAD)
+    if k === nothing && !occursin(r"^\s*icosphere"i, s.mesh)
+        Makie.unsafe_set!(mpath, s.mesh)
+    end
+    # initial ψ: menu entries fill the formula field; the field is what is used
+    popts = _psi_options(v)
+    b = findfirst(p -> p.first == lowercase(strip(s.psi)), PSI_BUILTINS)
+    formula0 = b === nothing ? s.psi : PSI_BUILTINS[b].second
+    kp = findfirst(o -> o[2] == formula0, popts)
+    r = nextrow()
+    _slabel(g[r, 1], "initial ψ")
+    pmenu = _smenu(g[r, 2:4], popts, kp === nothing ? "" : popts[kp][1])
+    kp === nothing && (pmenu.i_selected[] = 0)                  # typed formula: no entry
+    r = nextrow()
+    _slabel(g[r, 1], "formula")
+    ftb = _stextbox(g[r, 2:4], formula0; width=SETUP_FULL_W)
+    on(pmenu.selection) do txt
+        txt === nothing || Makie.unsafe_set!(ftb, txt)
+    end
+    r = nextrow()
+    pname = Textbox(g[r, 1:2]; placeholder="name for the formula",
+                    width=SETUP_LABEL_W + SETUP_FIELD_W + 6, fontsize=SETUP_FONTSIZE,
+                    halign=:left, textpadding=SETUP_PAD)
+    bsave = _sbutton(g[r, 3:4], "Save formula")
+    r = nextrow()
+    _slabel(g[r, 1], "Δt")
+    dttb = _stextbox(g[r, 2], _fmt_num(s.dt); validator=Float64)
+    _slabel(g[r, 3], "V0 growth")
+    v0tb = _stextbox(g[r, 4], _fmt_num(s.V0grad); validator=Float64)
+    r = nextrow()
+    _slabel(g[r, 1], "integrator")
+    imenu = _smenu(g[r, 2], ["euler", "heun", "trbdf2"], string(o0.integrator); width=SETUP_FIELD_W)
+    _slabel(g[r, 3], "adaptive")
+    ad = Toggle(g[r, 4]; active=o0.adaptive, halign=:left)
+    r = nextrow()
+    _slabel(g[r, 1], "Newton")
+    nmenu = _smenu(g[r, 2], ["chord", "full"], string(o0.newton); width=SETUP_FIELD_W)
+    _slabel(g[r, 3], "volume")
+    vmenu = _smenu(g[r, 4], ["penalty", "constraint"], string(o0.volume); width=SETUP_FIELD_W)
+    r = nextrow()
+    _slabel(g[r, 1], "ψ source")
+    smenu = _smenu(g[r, 2], ["legacy", "density"], string(o0.source); width=SETUP_FIELD_W)
+    r = nextrow()
+    bstart = _sbutton(g[r, 1:2], "Start new run")
+    breset = _sbutton(g[r, 3:4], "Reset")
+    Label(g[nextrow(), 1:4], v.info; halign=:left, fontsize=11, color=:gray30, tellwidth=false,
+          word_wrap=true)
+    # --- initial ψ builder ---
+    _stitle(g[nextrow(), 1:4], "Initial ψ: level + perturbation")
+    r = nextrow()
+    _slabel(g[r, 1], "level")
+    blevel = _stextbox(g[r, 2], "0.5"; validator=Float64)
+    _slabel(g[r, 3], "amplitude")
+    bamp = _stextbox(g[r, 4], "0.1"; validator=Float64)
+    r = nextrow()
+    _slabel(g[r, 1], "perturb.")
+    bkind = _smenu(g[r, 2:4], PERTURBATION_MENU, "Gaussian bump at (θ0, φ0)")
+    r = nextrow()
+    _slabel(g[r, 1], "θ0 (°)")
+    btheta = _stextbox(g[r, 2], "0"; validator=Float64)
+    _slabel(g[r, 3], "φ0 (°)")
+    bphi = _stextbox(g[r, 4], "0"; validator=Float64)
+    r = nextrow()
+    _slabel(g[r, 1], "width (°)")
+    bwidth = _stextbox(g[r, 2], "30"; validator=Float64)
+    _slabel(g[r, 3], "mode")
+    bmode = _stextbox(g[r, 4], "2"; validator=Int)
+    buse = _sbutton(g[nextrow(), 1:4], "→ formula (then Start new run)")
+    # --- model constants ---
+    _stitle(g[nextrow(), 1:4], "Model constants")
+    consts = Textbox[]
+    for (i, name) in enumerate(CONST_NAMES)
+        c = isodd(i) ? 1 : 3
+        isodd(i) && nextrow()
+        _slabel(g[row[], c], string(name))
+        push!(consts, _stextbox(g[row[], c+1], _fmt_num(getfield(s.params, name)); validator=Float64))
+    end
+    bapply = _sbutton(g[nextrow(), 1:4], "Apply to the running simulation")
+    Label(g[nextrow(), 1:4],
+          "formula: θ, φ, x, y, z, r, π; + − * / ^, comparisons,\na ? b : c, sin, exp, min, clamp, rand, …";
+          halign=:left, justification=:left, fontsize=10, color=:gray40, tellwidth=false)
+    colsize!(g, 1, Fixed(SETUP_LABEL_W))
+    colsize!(g, 3, Fixed(SETUP_LABEL_W))
+    colgap!(g, 6)
+    rowgap!(g, 5)
+    ui = _SetupUI(mmenu, mpath, pmenu, ftb, pname, bsave, dttb, v0tb, imenu, ad, nmenu, vmenu,
+                  smenu, bstart, breset, blevel, bamp, bkind, btheta, bphi, bwidth, bmode, buse,
+                  consts, bapply)
+    v.sui = ui
+    on(bsave.clicks) do _
+        _try(v, "save formula") do
+            name = _text(pname)
+            save_psi_preset(v.presets_file, name, _text(ftb))
+            pmenu.options[] = _psi_options(v)
+            _message!(v, "saved formula `$name` to $(v.presets_file)")
+        end
+    end
+    on(buse.clicks) do _
+        _try(v, "ψ builder") do
+            f = psi_ic_formula(; level=_number(blevel, "level"), amplitude=_number(bamp, "amplitude"),
+                               kind=something(bkind.selection[], :none),
+                               theta0=_number(btheta, "θ0"), phi0=_number(bphi, "φ0"),
+                               width=_number(bwidth, "width"), mode=_integer(bmode, "mode"),
+                               clamp=true)
+            psi_formula(f)
+            pmenu.i_selected[] = 0
+            Makie.unsafe_set!(ftb, f)
+            _message!(v, "initial ψ formula set; \"Start new run\" uses it")
+        end
+    end
+    on(bapply.clicks) do _
+        _try(v, "model constants") do
+            p = _consts_from_ui(v)
+            send_command!(v.runner, :params, p)
+            _message!(v, "model constants applied from the next step on")
+        end
+    end
+    on(bstart.clicks) do _
+        _try(v, "new run") do
+            restart!(v, _setup_from_ui(v))
+        end
+    end
+    on(breset.clicks) do _
+        _try(v, "reset") do
+            reset_run!(v)
+        end
+    end
+    return g
+end
+
+_text(tb::Textbox) = String(strip(something(tb.displayed_string[], "")))
+
+function _number(tb::Textbox, what)
+    t = _text(tb)
+    x = tryparse(Float64, t)
+    (x === nothing || !isfinite(x)) && throw(ArgumentError("$what: `$t` is not a number"))
+    return x
+end
+
+function _integer(tb::Textbox, what)
+    t = _text(tb)
+    x = tryparse(Int, t)
+    x === nothing && throw(ArgumentError("$what: `$t` is not an integer"))
+    return x
+end
+
+function _consts_from_ui(v::HydraViewer)
+    ui = v.sui
+    vals = Dict{Symbol,Float64}(n => _number(ui.consts[i], string(n)) for (i, n) in enumerate(CONST_NAMES))
+    return Params(; vals..., ξ=v.runner.params.ξ)
+end
+
+function _show_consts!(v::HydraViewer, p::Params)
+    v.sui === nothing && return
+    for (i, n) in enumerate(CONST_NAMES)
+        Makie.unsafe_set!(v.sui.consts[i], _fmt_num(getfield(p, n)))
+    end
+    return
+end
+
+# The SimSetup described by the panel's widgets.
+function _setup_from_ui(v::HydraViewer)
+    ui = v.sui
+    ui === nothing && error("no setup panel")
+    path = _text(ui.mesh_path)
+    mesh = isempty(path) ? ui.mesh_menu.selection[] : path
+    mesh === nothing && throw(ArgumentError("choose a mesh"))
+    psi = _text(ui.formula)
+    isempty(psi) && throw(ArgumentError("give an initial ψ (formula, built-in name or `file`)"))
+    b = findfirst(p -> p.second == psi, PSI_BUILTINS)
+    b === nothing || (psi = PSI_BUILTINS[b].first)       # built-in: use it by name
+    sel(m) = Symbol(something(m.selection[], "?"))
+    opts = Options(v.setup.opts; integrator=sel(ui.integrator), adaptive=ui.adaptive.active[],
+                   newton=sel(ui.newton), volume=sel(ui.volume), source=sel(ui.source))
+    return SimSetup(mesh=mesh, psi=psi, dt=_number(ui.dt, "Δt"),
+                    V0grad=_number(ui.V0grad, "V0 growth"), params=_consts_from_ui(v), opts=opts)
+end
+
+# true while a text field or a menu of the setup panel has the keyboard
+function _setup_has_focus(v::HydraViewer)
+    ui = v.sui
+    ui === nothing && return false
+    for tb in (ui.mesh_path, ui.formula, ui.preset_name, ui.dt, ui.V0grad, ui.b_level, ui.b_amp,
+               ui.b_theta, ui.b_phi, ui.b_width, ui.b_mode)
+        tb.focused[] && return true
+    end
+    any(tb -> tb.focused[], ui.consts) && return true
+    for m in (ui.mesh_menu, ui.psi_menu, ui.integrator, ui.newton, ui.volume, ui.source, ui.b_kind)
+        m.is_open[] && return true
+    end
+    return false
+end
+
+# ---------------------------------------------------------------------------------------------
+# target volume while running (run panel, live mode)
+
+const VOL_FACTORS = collect(0.5:0.05:3.0)      # V0 / volume of the reference configuration
+const GROWTH_VALUES = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0]
+
+function _build_volume_panel!(v::HydraViewer, g, nextrow)
+    Label(g[nextrow(), 1], "target volume V0"; halign=:left, font=:bold)
+    tosc = _toggle_row(g, nextrow(), false, "oscillating V0 (sawtooth)")
+    sV0 = Slider(g[nextrow(), 1]; range=1:length(VOL_FACTORS), startvalue=findfirst(==(1.5), VOL_FACTORS))
+    lV0 = Label(g[nextrow(), 1], ""; halign=:left, fontsize=12)
+    srate = Slider(g[nextrow(), 1]; range=1:length(GROWTH_VALUES), startvalue=4)
+    lrate = Label(g[nextrow(), 1], ""; halign=:left, fontsize=12)
+    v.vui = _VolumeUI(tosc, sV0, lV0, srate, lrate, 1.0, false)
+    _sync_volume_ui!(v)
+    onany(tosc.active, sV0.value, srate.value) do _, _, _
+        _send_volume!(v)
+    end
+    return
+end
+
+function _volume_labels!(v::HydraViewer)
+    ui = v.vui
+    ui === nothing && return
+    f = VOL_FACTORS[ui.V0.value[]]
+    osc = ui.osc.active[]
+    ui.V0label.text[] = @sprintf("%s V0 = %.4g  (%.2f × start volume)", osc ? "rest" : "constant",
+                                 f * ui.vref, f)
+    g = GROWTH_VALUES[ui.rate.value[]]
+    cyc = 0.5 / g
+    ui.ratelabel.text[] = osc ?
+        @sprintf("growth %g /t, +0.5 then reset: cycle %.3g t", g, cyc) :
+        @sprintf("growth %g /t (when oscillating)", g)
+    return
+end
+
+# widgets follow the runner's schedule (start, new run); sends nothing
+function _sync_volume_ui!(v::HydraViewer)
+    ui = v.vui
+    ui === nothing && return
+    r = v.runner
+    ui.vref = HydraFast.reference_target_volume(r.state.mesh, r.state.opts) / 1.5
+    sch = r.schedule
+    ui.updating = true
+    try
+        ui.osc.active[] = sch.V0grad > 0
+        set_close_to!(ui.V0, argmin(abs.(VOL_FACTORS .* ui.vref .- sch.V0rest)))
+        sch.V0grad > 0 && set_close_to!(ui.rate, argmin(abs.(GROWTH_VALUES .- sch.V0grad)))
+    finally
+        ui.updating = false
+    end
+    _volume_labels!(v)
+    return
+end
+
+function _send_volume!(v::HydraViewer)
+    ui = v.vui
+    (ui === nothing || ui.updating) && return
+    V0 = VOL_FACTORS[ui.V0.value[]] * ui.vref
+    g = ui.osc.active[] ? GROWTH_VALUES[ui.rate.value[]] : 0.0
+    send_command!(v.runner, :volume, VolumeSchedule(V0; V0grad=g))
+    _volume_labels!(v)
+    return
+end
+
+# ---------------------------------------------------------------------------------------------
+# new runs (setup panel, Reset)
+
+"""
+    restart!(v::HydraViewer, setup::SimSetup; paused=false) -> v
+
+Start a new live run from `setup` in this window (what "Start new run" does). Returns at once:
+the state is built in a background task while the current run continues; then the current run
+is stopped, the new one is started (with the viewer's `record_every`, `steps_per_publish`,
+`max_steps`, `t_end`, `callback` and the current speed) and the window switches to its mesh.
+[`restart_pending`](@ref) is `true` until then. An invalid setup is reported in the window (and
+logged) and the current run keeps going. A runner passed to `viewer(runner)` is stopped too.
+"""
+function restart!(v::HydraViewer, setup::SimSetup; paused::Bool=false)
+    _begin_restart!(v, setup, () -> build_state(setup), paused)
+    _message!(v, "preparing the new run ($(setup.mesh)) …")
+    return v
+end
+
+"""
+    reset_run!(v::HydraViewer; paused=false) -> v
+
+Start the current run again from its first snapshot (positions, ψ, t), with the current model
+constants, options, Δt and target-volume settings (what "Reset" does; see [`restart!`](@ref)).
+"""
+function reset_run!(v::HydraViewer; paused::Bool=false)
+    s0 = v.snap0
+    s0 === nothing && error("no initial snapshot")
+    r = v.runner
+    mesh, opts, params, sched, Δt = r.state.mesh, r.state.opts, r.params, r.schedule, r.Δt
+    info = v.info[]
+    builder = () -> (state=SimState(mesh, s0.x, s0.ψ; params=params, opts=opts, V0=sched.V0rest,
+                                    t=s0.t),
+                     dt=Δt, schedule=sched, info=info)
+    _begin_restart!(v, v.setup, builder, paused)
+    _message!(v, "restarting from t = $(s0.t) …")
+    return v
+end
+
+function _begin_restart!(v::HydraViewer, setup::SimSetup, builder, paused::Bool)
+    v.mode === :live || error("needs a live viewer")
+    v.closed && error("the viewer is closed")
+    v.restart === nothing || error("a new run is already being prepared")
+    task = Threads.@spawn :default builder()
+    v.restart = _Restart(setup, task, :building, nothing, nothing, paused)
+    return v
+end
+
+"""
+    restart_pending(v::HydraViewer) -> Bool
+
+`true` while a new run requested with [`restart!`](@ref) or [`reset_run!`](@ref) is being
+prepared.
+"""
+restart_pending(v::HydraViewer) = v.restart !== nothing
+
+_task_error(t::Task) = (e = t.result; e isa TaskFailedException ? e.task.result : e)
+
+# Advance a pending new run (tick handler, main thread; never waits).
+function _poll_restart!(v::HydraViewer)
+    rs = v.restart
+    rs === nothing && return
+    if rs.phase === :building
+        istaskdone(rs.builder) || return
+        if istaskfailed(rs.builder)
+            v.restart = nothing
+            e = _task_error(rs.builder)
+            @error "HydraFast viewer: the new run could not be set up" exception = e
+            _message!(v, "new run failed: " * first(split(sprint(showerror, e), '\n')))
+            return
+        end
+        rs.built = fetch(rs.builder)
+        send_command!(v.runner, :stop)
+        rs.phase = :stopping
+    end
+    if rs.phase === :stopping
+        isrunning(v.runner) && return
+        b = rs.built
+        kw = v.live_kw
+        rs.runner = start_live(b.state, b.dt; schedule=b.schedule, paused=true,
+                               record_every=get(kw, :record_every, 10),
+                               steps_per_publish=get(kw, :steps_per_publish, 1),
+                               rtf=v.runner.rtf, max_steps=get(kw, :max_steps, typemax(Int)),
+                               t_end=get(kw, :t_end, Inf), callback=get(kw, :callback, nothing))
+        rs.phase = :starting
+    end
+    if rs.phase === :starting
+        r = rs.runner
+        snap = latest_snapshot(r)
+        if snap === nothing
+            if live_error(r) !== nothing
+                v.restart = nothing
+                v.runner = r
+                v.owns_runner = true
+                _message!(v, "new run failed: " *
+                             first(split(sprint(showerror, live_error(r).ex), '\n')))
+            end
+            return
+        end
+        v.runner = r
+        v.owns_runner = true
+        v.snap0 = snap
+        _set_mesh!(v, r.state.mesh, snap)
+        v.setup = rs.setup
+        v.info[] = rs.built.info
+        v.follow = true
+        v.nsnap = 1
+        if v.slider !== nothing
+            v.updating_slider = true
+            try
+                v.slider.range[] = 1:2
+                set_close_to!(v.slider, 1)
+            finally
+                v.updating_slider = false
+            end
+            _update_slider_label!(v)
+        end
+        v.rate_ns = 0
+        v.steps_per_s = NaN
+        v.speedlabel === nothing || (v.speedlabel.text[] = _rtf_text(r.rtf, r.Δt))
+        _sync_volume_ui!(v)
+        _show_consts!(v, r.params)
+        v.restart = nothing
+        rs.paused || send_command!(r, :resume)
+        _message!(v, "new run: " * rs.built.info)
+    end
+    return
+end
+
+# ---------------------------------------------------------------------------------------------
+# 3D axes through the origin, with ticks; rebuilt when the shape outgrows them (or shrinks a lot)
+
+const AXIS_COLORS = (:firebrick, :forestgreen, :royalblue)
+
+function _nice_step(x::Float64)
+    e = floor(log10(x))
+    f = x / 10^e
+    m = f <= 1 ? 1.0 : f <= 2 ? 2.0 : f <= 2.5 ? 2.5 : f <= 5 ? 5.0 : 10.0
+    return m * 10^e
+end
+
+_fmt_tick(x) = (y = round(x; sigdigits=4); isinteger(y) ? string(Int(y)) : string(y))
+
+# per-coordinate extent and the largest distance from the origin
+function _extent(s::Snapshot)
+    x = s.x
+    lo = [Inf, Inf, Inf]
+    hi = [-Inf, -Inf, -Inf]
+    R2 = 0.0
+    @inbounds for i in 1:3:length(x)
+        for d in 0:2
+            lo[d+1] = min(lo[d+1], x[i+d])
+            hi[d+1] = max(hi[d+1], x[i+d])
+        end
+        R2 = max(R2, x[i]^2 + x[i+1]^2 + x[i+2]^2)
+    end
+    return lo, hi, sqrt(R2)
+end
+
+function _build_axes!(v::HydraViewer, R::Float64)
+    for p in v.axplots
+        delete!(v.scene, p)
+    end
+    empty!(v.axplots)
+    R = max(R, 1e-3)
+    step = _nice_step(1.4R / 5)
+    n = ceil(Int, 1.4R / step)
+    L = n * step
+    tick = 0.03L
+    for d in 1:3
+        e = zeros(3)
+        e[d] = 1.0
+        t = zeros(3)
+        t[d == 3 ? 1 : 3] = tick                     # tick marks across the axis
+        segs = Point3f[Point3f((-L * e)...), Point3f((L * e)...)]
+        pos = Point3f[]
+        labels = String[]
+        for k in -n:n
+            k == 0 && continue
+            c = k * step * e
+            push!(segs, Point3f((c - t)...), Point3f((c + t)...))
+            push!(pos, Point3f((c + 2.5t)...))
+            push!(labels, _fmt_tick(k * step))
+        end
+        push!(pos, Point3f(((L + 3tick) * e)...))
+        push!(labels, ("x", "y", "z")[d])
+        col = AXIS_COLORS[d]
+        push!(v.axplots, linesegments!(v.scene, segs; color=col, linewidth=1.5, visible=v.show_axes))
+        push!(v.axplots, text!(v.scene, pos; text=labels, color=col, fontsize=11,
+                               align=(:center, :center), visible=v.show_axes))
+    end
+    v.axL = L
+    return v
+end
+
+# rebuild the axes if the shape no longer fits well (called with the overlay, ≤ 10 times/s)
+function _check_axes!(v::HydraViewer, R::Float64)
+    v.show_axes[] || return
+    if v.axL == 0 || R > 0.92v.axL || R < 0.4v.axL
+        _build_axes!(v, R)
+    end
+    return
 end
 
 # two-way link between two Bool observables (no update loops)
@@ -746,6 +1480,7 @@ function _on_tick!(v::HydraViewer, tick)
     _camera_motion!(v, dt)
     # new data
     if v.mode === :live
+        v.restart === nothing || _poll_restart!(v)
         r = v.runner
         if v.follow
             s = latest_snapshot(r)
@@ -839,7 +1574,9 @@ end
 function _on_key!(v::HydraViewer, kev)
     k = kev.key
     if kev.action == Keyboard.press
-        if haskey(ROT_KEYS, k)
+        if _setup_has_focus(v)
+            return              # typing in the setup panel
+        elseif haskey(ROT_KEYS, k)
             de, da = ROT_KEYS[k]
             v.pending[1] += de * KEY_STEP_ANGLE
             v.pending[2] += da * KEY_STEP_ANGLE
@@ -859,6 +1596,8 @@ function _on_key!(v::HydraViewer, kev)
             v.mode === :live && v.runner.paused && send_command!(v.runner, :step)
         elseif k == Keyboard.e
             v.show_edges[] = !v.show_edges[]
+        elseif k == Keyboard.a
+            v.show_axes[] = !v.show_axes[]
         elseif k == Keyboard.p
             @async _try(v, "screenshot") do
                 _message!(v, "saved " * screenshot(v))
@@ -908,6 +1647,7 @@ function _update_overlay!(v::HydraViewer, now::UInt64; force::Bool=false)
     s = v.current
     if v.mode === :live
         r = v.runner
+        isempty(v.info[]) || print(io, v.info[], "\n")
         st = live_status(r)
         if st === :failed
             err = live_error(r)
@@ -916,6 +1656,7 @@ function _update_overlay!(v::HydraViewer, now::UInt64; force::Bool=false)
             print(io, "solver ", st)
             isfinite(v.steps_per_s) && st === :running && @printf(io, "  (%.1f steps/s)", v.steps_per_s)
             v.follow || print(io, "   [showing history]")
+            v.restart === nothing || print(io, "   [preparing a new run]")
             print(io, "\n")
         end
     else
@@ -927,6 +1668,10 @@ function _update_overlay!(v::HydraViewer, now::UInt64; force::Bool=false)
         @printf(io, "V0 = %.4f   V = %.4f\n", s.V0, s.V)
         lo, hi = extrema(s.ψ)
         @printf(io, "ψ ∈ [%.3f, %.3f]\n", lo, hi)
+        xl, xh, R = _extent(s)
+        @printf(io, "size x %.3f  y %.3f  z %.3f   max radius %.3f\n", xh[1] - xl[1], xh[2] - xl[2],
+                xh[3] - xl[3], R)
+        _check_axes!(v, R)
         ss = s.stats
         @printf(io, "Newton its %d   factorizations %d   %.1f ms/step\n", ss.newton_its,
                 ss.factorizations, 1e3 * ss.wall)
@@ -941,8 +1686,10 @@ function _update_overlay!(v::HydraViewer, now::UInt64; force::Bool=false)
     if v.recorder !== nothing
         @printf(io, "● REC %d frames (%d dropped)\n", v.recorder.frames, v.recorder.dropped)
     end
-    if !isempty(v.message) && now - v.message_ns < 5_000_000_000
-        print(io, v.message, "\n")
+    if !isempty(v.message) && now - v.message_ns < 8_000_000_000
+        m = v.message
+        length(m) > 110 && (m = first(m, 107) * "…")
+        print(io, m, "\n")
     end
     txt = String(take!(io))
     txt == v.overlay[] || (v.overlay[] = txt)
@@ -1100,6 +1847,10 @@ function _cleanup!(v::HydraViewer)
     if v.owns_runner && v.runner !== nothing && isrunning(v.runner)
         send_command!(v.runner, :stop)
     end
+    rs = v.restart
+    if rs !== nothing && rs.runner !== nothing && isrunning(rs.runner)
+        send_command!(rs.runner, :stop)
+    end
     return
 end
 
@@ -1116,6 +1867,11 @@ function Base.close(v::HydraViewer)
     if v.owns_runner && v.runner !== nothing
         stop_live!(v.runner; rethrow=false)
     end
+    rs = v.restart
+    if rs !== nothing && rs.runner !== nothing
+        stop_live!(rs.runner; rethrow=false)
+    end
+    v.restart = nothing
     return nothing
 end
 

@@ -8,7 +8,9 @@
 #      A: solver paused,  B: solver running (the acceptance case)
 # 2. keyboard path (→ tap = 5°, → held 1 s, Space pause, S single step)
 # 3. PNG screenshot, 3 s live MP4 recording, save the live run (JLD2)
-# 4. replay of the saved run (playback + spin), MP4 export of the replay
+# 4. setup panel: focus handling, live model constants and target volume, ψ builder, new run
+#    on another mesh, invalid formula, Reset, continuing the saved run, formula preset, axes
+# 5. replay of the saved run (playback + spin), MP4 export of the replay
 # Results: printed and written to out/gui_selfcheck/summary.txt (out/ is git-ignored).
 # Environment: HYDRA_BOOST=0 / HYDRA_HIRES=0 disable the render-thread priority boost / the 1 ms
 # timer period (Windows), for comparison.
@@ -215,6 +217,66 @@ function main(level::Int, seconds::Float64)
     run = HydraFast.live_run(r)
     runfile = save_run(joinpath(OUT, "live_run.jld2"), run)
     check("saved live run $(runfile) ($(length(run.snapshots)) snapshots)", length(run.snapshots) >= 2)
+
+    say("\nsetup panel, new runs, live controls")
+    ui = v.sui
+    check("setup panel and volume controls present", ui !== nothing && v.vui !== nothing)
+    Makie.focus!(ui.formula)                    # typing in a field must not reach the viewer keys
+    key!(v, Keyboard.space, Keyboard.press); key!(v, Keyboard.space, Keyboard.release)
+    sleep(0.5)
+    check("keys are ignored while a text field has the focus", r.paused)
+    Makie.defocus!(ui.formula)
+    Makie.unsafe_set!(ui.consts[4], "10")       # σ0
+    ui.apply.clicks[] += 1
+    set_close_to!(v.vui.V0, findfirst(==(2.0), HFX.VOL_FACTORS))
+    send_command!(r, :step)
+    check("model constants and target volume reach the running solver",
+          waitfor(() -> r.params.σ0 == 10.0 && latest_snapshot(r).V0 ≈ 2.0 * v.vui.vref, 60))
+    ui.b_kind.i_selected[] = findfirst(o -> o[2] === :bump, HFX.PERTURBATION_MENU)
+    ui.b_use.clicks[] += 1
+    check("ψ builder fills the formula field", startswith(HFX._text(ui.formula), "clamp(0.5 + 0.1*exp("))
+    ui.mesh_menu.i_selected[] = 2               # icosphere 2
+    ui.integrator.i_selected[] = 3              # trbdf2
+    ui.adaptive.active[] = true
+    ui.start.clicks[] += 1
+    ok = waitfor(() -> !HFX.restart_pending(v), 120)
+    check("new run from the panel (icosphere 2, adaptive TR-BDF2, builder ψ, σ0 = 10)",
+          ok && v.mesh.N == 162 && v.runner !== r && v.runner.state.opts.adaptive &&
+          v.runner.params.σ0 == 10.0 && startswith(v.setup.psi, "clamp("))
+    check("previous runner stopped", HydraFast.live_status(r) === :stopped)
+    r2 = v.runner
+    check("new run steps and is displayed",
+          waitfor(() -> r2.steps >= 5 && v.current === latest_snapshot(r2), 60))
+    check("adaptive Δt in use", waitfor(() -> latest_snapshot(r2).stats.dt != r2.Δt, 30))
+    Makie.unsafe_set!(ui.formula, "foo(θ)")
+    ui.start.clicks[] += 1
+    waitfor(() -> !HFX.restart_pending(v), 60)
+    check("invalid formula reported, current run kept",
+          v.runner === r2 && occursin("unknown function", v.message) && isrunning(r2))
+    ui.reset.clicks[] += 1
+    check("Reset starts the run again from t = 0",
+          waitfor(() -> !HFX.restart_pending(v), 60) && v.runner !== r2 && v.snap0.t == 0.0)
+    HFX.reset_frame_stats!(v)
+    HFX.restart!(v, SimSetup(mesh=runfile, psi="file", opts=Options(threads=0, newton=NEWTON)))
+    ok = waitfor(() -> !HFX.restart_pending(v), 300)
+    sleep(1.0)
+    sS = HFX.frame_stats(v)
+    lastsnap = run.snapshots[end]
+    check("continued the saved run ($(mesh.N) nodes from t = $(lastsnap.t))",
+          ok && v.mesh.N == mesh.N && v.snap0.t == lastsnap.t && v.snap0.ψ == lastsnap.ψ)
+    say("   switching to $(mesh.N) nodes: ", fmt(sS))
+    check("the switch does not freeze the window (longest frame < 1 s)", sS.n > 0 && sS.max < 1000)
+    Makie.unsafe_set!(ui.preset_name, "selfcheck band")
+    Makie.unsafe_set!(ui.formula, "abs(z) < 0.2")
+    ui.save.clicks[] += 1
+    check("formula saved and offered in the ψ menu",
+          any(o -> o[1] == "selfcheck band (saved)", ui.psi_menu.options[]))
+    check("3D axes drawn", length(v.axplots) == 6 && v.axL > 0)
+    v.vui.osc.active[] = true
+    check("oscillating V0 switched on", waitfor(() -> v.runner.schedule.V0grad > 0, 10))
+    sleep(1.0)
+    png2 = HFX.screenshot(v, joinpath(OUT, "live_panels.png"))
+    say("   screenshot with the panels: ", png2)
     stop_live!(r)
     close(v)
     check("live window closed, runner stopped", !isopen(v) && HydraFast.live_status(r) === :stopped)

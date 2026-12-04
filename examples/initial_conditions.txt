@@ -1,0 +1,16 @@
+# Named initial conditions for ψ (one `name = formula` per line), offered in the viewer's
+# "initial ψ" menu; "Save formula" in the viewer adds entries here.
+#
+# The formula gives ψ at a node; the value on a triangle is the mean over its three nodes.
+# Variables: θ (theta, polar angle, 0 at the north pole), φ (phi, azimuth −π…π), x, y, z, r.
+# Constants π (pi), ℯ. Operators + − * / ^, comparisons (true = 1, false = 0), a ? b : c,
+# &&, ||, and abs, sqrt, exp, log, sin, cos, tan, asin, acos, atan, min, max, clamp, ifelse,
+# floor, ceil, round, mod, hypot, rand, …
+
+band = abs(z) < 0.3
+two caps = abs(cos(θ)) > 0.7
+small cap = θ < π/6
+stripes = 0.5 + 0.5*sin(4φ)
+spiral = 0.5 + 0.5*sin(3φ + 6θ)
+noisy monopole = clamp((θ < π/2 ? 0.9 : 0.1) + 0.2*(rand() - 0.5), 0, 1)
+gradient = (1 + cos(θ))/2

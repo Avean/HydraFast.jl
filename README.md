@@ -105,14 +105,43 @@ chord Newton a step allocates no memory, which keeps the GUI free of GC pauses. 
 ## GUI viewer
 
 The viewer is a package extension on GLMakie (the core package does not load it). Start Julia
-with one interactive thread for the GUI and the rest for the solver:
+with one interactive thread for the GUI and the rest for the solver (`-t 7,1` on 8 cores: 7
+threads for the solver, 1 for the window):
 
 ```
 julia --project=examples -e 'using Pkg; Pkg.instantiate()'
 julia --project=examples -t 7,1 examples/live_viewer.jl 5        # icosphere level 5 (10 242 nodes)
+julia --project=examples -t 7,1 examples/live_viewer.jl 3 "θ < π/3 ? 1 : 0" 0.02
+julia --project=examples -t 7,1 examples/live_viewer.jl $env:HYDRA_REPO/data/IC_Even81.jld2 monopole
 julia --project=examples examples/replay.jl out/run.jld2 --mp4 out/run.mp4
-julia --project=examples -t 7,1 examples/gui_selfcheck.jl 5 10   # unattended check, ~2 min
+julia --project=examples -t 7,1 examples/gui_selfcheck.jl 5 10   # unattended check, ~3 min
 ```
+
+`live_viewer.jl [mesh] [ψ] [Δt]`: mesh is an icosphere level or a file (`.off`, a Hydra_General
+initial condition `.jld2`, a saved run), ψ a built-in name, a formula or `file`.
+Everything can be changed in the window:
+
+- **New run** (left): mesh (icospheres, the `.off`/`.jld2` files of `$HYDRA_REPO/meshes`,
+  `$HYDRA_REPO/data` and `out/`, or a typed path), initial ψ (built-in, saved formula, ψ stored
+  in the file, or any formula), Δt, V0 growth, integrator, adaptive Δt, Newton variant, volume
+  and source model. "Start new run" builds the state in the background and switches over;
+  "Reset" restarts the current run from its first snapshot.
+- **Initial ψ: level + perturbation**: constant level plus noise, a Gaussian bump or a cap at
+  (θ0, φ0), or a Legendre / azimuthal mode, with amplitude; "→ formula" writes the formula, which
+  "Save formula" can store under a name (`examples/initial_conditions.txt`).
+- **Model constants** η, κ0, κ1, σ0, α, β: used by new runs; "Apply to the running simulation"
+  changes them from the next step on.
+- **Target volume V0** (right): constant V0 (slider, as a multiple of the start volume) or the
+  oscillating sawtooth (grow by `V0grad·Δt` per step, back to the rest value after +0.5), while
+  the simulation runs.
+- 3D axes with ticks (`A`) and the size of the shape in the overlay.
+
+Formulas give ψ at a node (the face value is the mean over its nodes) in the variables θ (polar
+angle from the north pole), φ (azimuth), x, y, z, r, with `+ − * / ^`, comparisons (true = 1),
+`a ? b : c`, `&&`, `||` and `sin`, `exp`, `min`, `clamp`, `rand`, … — e.g. `θ < π/3`,
+`0.5 + 0.1*sin(4φ)`, `abs(z) < 0.3`. In scripts: `initial_psi("θ < π/3", X, tris)`,
+`psi_ic_formula(level=0.5, amplitude=0.1, kind=:bump, theta0=30, width=20)`,
+`viewer(SimSetup(mesh="icosphere 4", psi="cosine", opts=Options(threads=0, newton=:chord)))`.
 
 In code (note: GLMakie also exports `Mesh`, so write `HydraFast.Mesh` after `using GLMakie`):
 

@@ -270,6 +270,28 @@ surface) chord Newton and the constraint did not converge, because their right-h
 were projected off the rigid motions, under which Σ|det|/6 is not invariant
 (`test/test_noalloc.jl`).
 
+## GUI extensions after M6: setup panel, ψ formulas, live controls, axes (done)
+
+Requested by the user after M1–M6:
+
+- `SimSetup`/`build_state` (`src/setup.jl`): a run from plain values (mesh source, initial ψ, Δt,
+  V0 growth, constants, options); ψ formulas (whitelisted, compiled in a sandbox module), preset
+  file, `psi_ic_formula` (level + perturbation). Built-ins as formulas give identical values.
+- Live runner: `:volume` and `:params` commands, adaptive TR-BDF2 steps with `opts.adaptive`.
+- Viewer: left panel (new run, Reset, ψ builder, model constants applied live), target-volume
+  controls in the run panel (constant V0 slider, sawtooth on/off, growth rate), 3D axes with
+  ticks, size of the shape in the overlay. A new run is built in a background task while the
+  current one continues; the window switches when the new runner has its first snapshot.
+- Tests: `test_setup.jl`, `test_live_controls.jl`, `test_live_controls_adaptive.jl`.
+  `examples/gui_selfcheck.jl` (5 10 chord): 34/34 checks, including a switch to a 10 242-node
+  run (longest frame during the switch 263 ms; the window keeps rendering while the state is
+  built).
+- Frame intervals with the solver paused, camera spinning, 10 242 nodes, 5 s each (quiet
+  machine): without/with the setup panel and axes p95 17.9–18.2 ms, max 19.1–20.2 ms, no frame
+  above 25 ms, so the panel and the axes cost nothing measurable. (In one self-check run the
+  paused and replay phases showed p95 ≈ 30 ms while the user was working on the machine; the
+  same build measured alone gave the numbers above.)
+
 ## Needs manual check on the user's PC
 
 - GUI viewer (`julia --project=examples -t 7,1 examples/live_viewer.jl 5`): look and layout of the
@@ -278,6 +300,10 @@ were projected off the rigid motions, under which Σ|det|/6 is not invariant
   overlay), PNG/MP4 quality and playback speed (`examples/gui_selfcheck.jl` writes them to
   `out/gui_selfcheck/`, with `summary_chord_newton.txt` / `summary_full_newton.txt` from the last
   unattended runs), the direction of ↑/↓ and the upside-down view after passing a pole.
+- Setup panel by hand: menus (mesh, initial ψ, perturbation), typing formulas and numbers
+  (Enter is not needed), "Start new run", "Reset", "Save formula", "Apply to the running
+  simulation", the target-volume slider and sawtooth toggle, the axes; whether the left panel
+  fits the screen (window 1700×950 at 100 % scaling).
 
 ## Open questions for the user
 

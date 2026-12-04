@@ -130,3 +130,21 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
   and `live_history(r, i)` clamps `i` to the current number of entries (the history can be
   thinned concurrently).
 - The examples (`live_viewer.jl`, `gui_selfcheck.jl`) use `newton = :chord` and one BLAS thread.
+- Additions without a reference counterpart (no effect on runs that do not use them):
+  - Setup panel in the live viewer and `SimSetup`/`build_state`: start a new run on another
+    mesh (icosphere, `.off`, Hydra_General IC, saved run) with another initial ψ, Δt, V0 growth,
+    integrator and model options; "Reset" restarts the current run from its first snapshot.
+  - Initial ψ from formulas (`initial_psi(formula, X, tris)`, `psi_formula`; whitelisted
+    syntax, compiled in a sandbox module), from Julia functions, from a preset file
+    (`read_psi_presets`/`save_psi_preset`) and from the builder `psi_ic_formula` (level plus
+    noise, Gaussian bump, cap, Legendre or azimuthal mode). The face value is the mean of the
+    nodal values, as for the built-in conditions; the built-ins expressed as formulas give
+    identical values (tested).
+  - Live runner commands `:volume` (new target-volume schedule: constant V0 or sawtooth, applied
+    from the next step, V0 set to the rest value at once) and `:params` (new model constants from
+    the next step; the kept factorisation is discarded). A run changed this way is no longer a
+    run of one parameter set; `live_run` reports the values in use when it is called.
+  - The live runner takes adaptive TR-BDF2 steps when `opts.adaptive` is set (before, it took
+    fixed steps of the given Δt with any options).
+  - 3D axes with ticks through the origin and the size of the shape (x/y/z extent, largest
+    radius) in the overlay.
