@@ -24,14 +24,23 @@ using HydraFast, Test
     # sawtooth from V0: grows by V0grad·Δt per step, reset above V0 + 0.5
     send_command!(r, :volume, VolumeSchedule(V0; V0grad=10.0))
     send_command!(r, :step, 8)
-    while r.steps < 11 && time() - t0 < 60
+    while latest_snapshot(r).step < 11 && time() - t0 < 60
         sleep(0.01)
     end
+    # another growth rate for the running sawtooth: V0 carries on (no reset to the rest value)
+    s = latest_snapshot(r)
+    @test s.step == 11
+    send_command!(r, :volume, VolumeSchedule(V0; V0grad=5.0))
+    send_command!(r, :step, 1)
+    while latest_snapshot(r).step < 12 && time() - t0 < 60
+        sleep(0.01)
+    end
+    @test latest_snapshot(r).V0 == HydraFast.next_V0(VolumeSchedule(V0; V0grad=10.0), s.V0, 0.02)
     stop_live!(r)
     v0s = [h.V0 for h in live_history(r)[5:end]]
     @test minimum(v0s) ≈ V0 && maximum(v0s) > V0 + 0.3 && maximum(v0s) <= V0 + 0.5 + 0.2 + 1e-12
     @test any(diff(v0s) .< 0)                      # at least one reset
-    @test live_run(r).schedule.V0grad == 10.0
+    @test live_run(r).schedule.V0grad == 5.0
 end
 
 @testset "live :params — new constants from the next step" begin

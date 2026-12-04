@@ -124,14 +124,18 @@ latest_snapshot(r::LiveRunner) = @atomic r.latest
 """
     send_command!(r::LiveRunner, cmd::Symbol, arg=nothing) -> Bool
 
-Queue a command for the solver task (never blocks). Commands are applied in order between steps:
+Queue a command for the solver task (never blocks). Commands are applied in order between steps
+(a `:step` adds steps that are taken once the queue is empty, so commands sent right after it
+may already apply to those steps):
 - `:pause`, `:resume`, `:toggle` — pause/resume (on pause the current state is published),
 - `:step` — when paused, do `arg` (default 1) steps and publish each; ignored while running,
 - `:speed` — steps per publish (`arg::Integer ≥ 1`),
 - `:rtf` — real-time factor, simulated time per wall-clock second (`arg > 0`, `Inf` = unthrottled),
 - `:volume` — new target-volume schedule (`arg::VolumeSchedule`) from the next step on; the
   target volume is set to `arg.V0rest` at once, so `VolumeSchedule(V0)` holds the volume at `V0`
-  and `VolumeSchedule(V0; V0grad=g)` starts a sawtooth from `V0` (see [`next_V0`](@ref)),
+  and `VolumeSchedule(V0; V0grad=g)` starts a sawtooth from `V0` (see [`next_V0`](@ref)). Only
+  when a running sawtooth gets another growth rate (same rest and threshold volumes, both rates
+  positive) does the target volume carry on from its current value,
 - `:params` — new model constants (`arg::Params`) from the next step on (the kept factorisation
   is discarded); the history keeps the snapshots, [`live_run`](@ref) reports the constants in
   use when it is called,
@@ -329,9 +333,12 @@ function _handle!(r::LiveRunner, ctl::_LiveControl, cmd::Pair{Symbol,Any})
         @atomic r.rtf = ctl.rtf
         _reanchor!(ctl, r.state)
     elseif c === :volume
+        old = ctl.sched
         ctl.sched = arg::VolumeSchedule
         @atomic r.schedule = ctl.sched
-        r.state.V0 = ctl.sched.V0rest
+        rate_only = old.V0grad > 0 && arg.V0grad > 0 && old.V0rest == arg.V0rest &&
+                    old.V0thresh == arg.V0thresh
+        rate_only || (r.state.V0 = ctl.sched.V0rest)
     elseif c === :params
         r.state.params = arg::Params
         @atomic r.params = r.state.params
