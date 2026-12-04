@@ -173,6 +173,7 @@ mutable struct _VolumeUI
     V0label::Label
     rate::Slider
     ratelabel::Label
+    sphere::Toggle                       # spherical shape constraint (Options.shape)
     vref::Float64                        # volume of the reference configuration
     V0val::Float64                       # rest/constant V0 in use (slider shows the nearest step)
     gval::Float64                        # growth rate in use when oscillating
@@ -667,6 +668,7 @@ function _build_panel!(v::HydraViewer, pos)
         end
         v.play_rate = PLAY_VALUES[idx0]
     end
+    Label(g[nextrow(), 1], "display"; halign=:left, font=:bold)
     tedge = _toggle_row(g, nextrow(), v.show_edges[], "mesh edges (E)")
     _sync!(v.show_edges, tedge.active)
     taxes = _toggle_row(g, nextrow(), v.show_axes[], "3D axes (A)")
@@ -1055,8 +1057,10 @@ function _setup_from_ui(v::HydraViewer)
     b = findfirst(p -> p.second == psi, PSI_BUILTINS)
     b === nothing || (psi = PSI_BUILTINS[b].first)       # built-in: use it by name
     sel(m) = Symbol(something(m.selection[], "?"))
+    shape = v.vui === nothing ? v.setup.opts.shape : v.vui.sphere.active[] ? :sphere : :free
     opts = Options(v.setup.opts; integrator=sel(ui.integrator), adaptive=ui.adaptive.active[],
-                   newton=sel(ui.newton), volume=sel(ui.volume), source=sel(ui.source))
+                   newton=sel(ui.newton), volume=sel(ui.volume), source=sel(ui.source),
+                   shape=shape)
     return SimSetup(mesh=mesh, psi=psi, dt=_number(ui.dt, "Δt"),
                     V0grad=_number(ui.V0grad, "V0 growth"), params=_consts_from_ui(v), opts=opts)
 end
@@ -1089,7 +1093,9 @@ function _build_volume_panel!(v::HydraViewer, g, nextrow)
     lV0 = Label(g[nextrow(), 1], ""; halign=:left, fontsize=12)
     srate = Slider(g[nextrow(), 1]; range=1:length(GROWTH_VALUES), startvalue=4)
     lrate = Label(g[nextrow(), 1], ""; halign=:left, fontsize=12)
-    v.vui = ui = _VolumeUI(tosc, sV0, lV0, srate, lrate, 1.0, NaN, GROWTH_VALUES[4], false)
+    Label(g[nextrow(), 1], "shape"; halign=:left, font=:bold)
+    tsph = _toggle_row(g, nextrow(), false, "spherical (nodes on a sphere)")
+    v.vui = ui = _VolumeUI(tosc, sV0, lV0, srate, lrate, tsph, 1.0, NaN, GROWTH_VALUES[4], false)
     _sync_volume_ui!(v)
     on(_ -> _send_volume!(v), tosc.active)
     on(sV0.value) do i
@@ -1099,6 +1105,16 @@ function _build_volume_panel!(v::HydraViewer, g, nextrow)
     on(srate.value) do i
         ui.updating || (ui.gval = GROWTH_VALUES[i])
         _send_volume!(v)
+    end
+    on(tsph.active) do on_
+        ui.updating && return
+        if restart_pending(v)
+            _message!(v, "a new run is being prepared: the shape setting applies to it")
+        elseif send_command!(v.runner, :shape, on_ ? :sphere : :free)
+            _message!(v, on_ ? "spherical shape from the next step on" : "free shape from the next step on")
+        else
+            _message!(v, "the simulation has stopped: Reset or Start new run use this setting")
+        end
     end
     return
 end
@@ -1129,6 +1145,7 @@ function _sync_volume_ui!(v::HydraViewer)
     sch.V0grad > 0 && (ui.gval = sch.V0grad)
     ui.updating = true
     try
+        ui.sphere.active[] = r.state.opts.shape === :sphere
         ui.osc.active[] = sch.V0grad > 0
         set_close_to!(ui.V0, argmin(abs.(VOL_FACTORS .* ui.vref .- sch.V0rest)))
         sch.V0grad > 0 && set_close_to!(ui.rate, argmin(abs.(GROWTH_VALUES .- sch.V0grad)))
@@ -1176,8 +1193,8 @@ end
     reset_run!(v::HydraViewer; paused=false) -> v
 
 Start the current run again from its first snapshot (positions, ψ, t), with the current
-options, Δt and target-volume settings and the model constants of the setup panel (those of the
-run without a panel); what "Reset" does, see [`restart!`](@ref).
+options, Δt and target-volume settings, the model constants of the setup panel (those of the
+run without a panel) and the shape toggle; what "Reset" does, see [`restart!`](@ref).
 """
 function reset_run!(v::HydraViewer; paused::Bool=false)
     s0 = v.snap0
@@ -1185,6 +1202,7 @@ function reset_run!(v::HydraViewer; paused::Bool=false)
     r = v.runner
     mesh, opts, sched, Δt = r.state.mesh, r.state.opts, r.schedule, r.Δt
     params = v.sui === nothing ? r.params : _consts_from_ui(v)
+    v.vui === nothing || (opts = Options(opts; shape=v.vui.sphere.active[] ? :sphere : :free))
     info = v.info[]
     builder = () -> (state=SimState(mesh, s0.x, s0.ψ; params=params, opts=opts, V0=sched.V0rest,
                                     t=s0.t),

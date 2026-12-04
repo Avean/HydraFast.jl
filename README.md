@@ -69,6 +69,7 @@ run  = simulate(st, 20, 0.2; schedule=VolumeSchedule(st.V0))
 | `source` | `:legacy` | `:legacy` (σ0·W_k) or `:density` (σ0·W_k/A0_k, mesh-independent) |
 | `volume` | `:penalty` | `:penalty` (η/2 (V0−V)²) or `:constraint` (exact V = V0) |
 | `volume_formula` | `:signed` | `:signed` or `:legacy_abs` (reference Σ\|det\|/6) |
+| `shape` | `:free` | `:free` or `:sphere` (shape constrained to a sphere centred at the origin) |
 | `newton` | `:full` | `:full` or `:chord` (keep the factorisation across iterations/steps) |
 | `elements` | `:analytic` | `:analytic` (hand-derived derivatives) or `:ad` (ForwardDiff, test oracle) |
 | `threads` | `1` | assembly tasks; `0` = all threads of the default pool |
@@ -79,6 +80,12 @@ Model constants are in `Params()` (η = 100, κ0 = 5, κ1 = 50, σ0 = 20, α = 1
 Model fixes (M6, off by default): `source=:density` makes the ψ dynamics independent of the mesh
 resolution; `volume=:constraint` keeps V = V0 exactly (the penalty leaves V ≈ 3% below V0) and
 stores the pressure in `state.p`.
+
+`shape=:sphere` keeps the shape a sphere centred at the origin: the nodes stay on |x| = R, and
+the equilibrium minimises the same energy over R and the node positions on the sphere, so the
+ψ pattern evolves on a sphere whose radius follows the target volume. It can be switched on and
+off while a live run is going (`send_command!(runner, :shape, :sphere)`, "spherical" toggle in
+the viewer).
 
 ```julia
 opts = Options(source=:density, volume=:constraint, integrator=:trbdf2, adaptive=true)
@@ -134,6 +141,8 @@ Everything can be changed in the window:
 - **Target volume V0** (right): constant V0 (slider, as a multiple of the start volume) or the
   oscillating sawtooth (grow by `V0grad·Δt` per step, back to the rest value after +0.5), while
   the simulation runs.
+- **Shape** (right): "spherical" keeps the shape a sphere (nodes on |x| = R) from the next step
+  on; off lets it deform freely again. New runs and Reset use this setting.
 - 3D axes with ticks (`A`) and the size of the shape in the overlay.
 
 Formulas give ψ at a node (the face value is the mean over its nodes) in the variables θ (polar

@@ -9,7 +9,8 @@
 # 2. keyboard path (→ tap = 5°, → held 1 s, Space pause, S single step)
 # 3. PNG screenshot, 3 s live MP4 recording, save the live run (JLD2)
 # 4. setup panel: focus handling, live model constants and target volume, ψ builder, new run
-#    on another mesh, invalid formula, Reset, continuing the saved run, formula preset, axes
+#    on another mesh, invalid formula, Reset, continuing the saved run, formula preset, axes,
+#    sawtooth and spherical shape toggles
 # 5. replay of the saved run (playback + spin), MP4 export of the replay
 # Results: printed and written to out/gui_selfcheck/summary.txt (out/ is git-ignored).
 # Environment: HYDRA_BOOST=0 / HYDRA_HIRES=0 disable the render-thread priority boost / the 1 ms
@@ -274,6 +275,12 @@ function main(level::Int, seconds::Float64)
     check("3D axes drawn", length(v.axplots) == 6 && v.axL > 0)
     v.vui.osc.active[] = true
     check("oscillating V0 switched on", waitfor(() -> v.runner.schedule.V0grad > 0, 10))
+    v.vui.sphere.active[] = true
+    onsphere(s) = (rr = [norm(s.x[3i-2:3i]) for i in 1:length(s.x)÷3];
+                   maximum(rr) - minimum(rr) < 1e-12 * maximum(rr))
+    s0 = latest_snapshot(v.runner)
+    check("spherical shape switched on (all nodes on one sphere)",
+          waitfor(() -> (s = latest_snapshot(v.runner); s.step > s0.step + 1 && onsphere(s)), 120))
     sleep(1.0)
     png2 = HFX.screenshot(v, joinpath(OUT, "live_panels.png"))
     say("   screenshot with the panels: ", png2)

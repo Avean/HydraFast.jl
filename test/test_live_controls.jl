@@ -75,3 +75,32 @@ end
     @test latest_snapshot(r).ψ ≈ st.ψ rtol = 1e-8
     @test latest_snapshot(r).x ≈ st.x rtol = 1e-8
 end
+
+@testset "live :shape — spherical shape constraint on and off while running" begin
+    X, tris = icosphere(2)
+    st = SimState(Mesh(X, tris), X, initial_psi(:monopole, X, tris))
+    r = start_live(st, 0.02; paused=true, record_every=1)
+    @test_throws ArgumentError send_command!(r, :shape, :cube)
+    spread(x) = (rr = [sqrt(x[3i-2]^2 + x[3i-1]^2 + x[3i]^2) for i in 1:length(x)÷3];
+                 (maximum(rr) - minimum(rr)) / maximum(rr))
+    t0 = time()
+    function waitstep(n)                # the first snapshot is published by the task
+        while (s = latest_snapshot(r); s === nothing || s.step < n) && time() - t0 < 60
+            sleep(0.01)
+        end
+    end
+    send_command!(r, :step, 2)
+    waitstep(2)
+    @test spread(latest_snapshot(r).x) > 0.05                 # free: the monopole deforms
+    send_command!(r, :shape, :sphere)
+    send_command!(r, :step, 2)
+    waitstep(4)
+    @test spread(latest_snapshot(r).x) < 1e-13
+    @test r.state.opts.shape === :sphere
+    send_command!(r, :shape, :free)
+    send_command!(r, :step, 2)
+    waitstep(6)
+    @test spread(latest_snapshot(r).x) > 0.05
+    stop_live!(r)
+    @test live_run(r).opts.shape === :free
+end

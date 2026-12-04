@@ -13,7 +13,8 @@
 # Everything that touches the `SimState` (stepping, volume, snapshot copies) happens inside the
 # solver task, so after `start_live` the caller must not use `runner.state` until the task ended.
 
-const LIVE_COMMANDS = (:pause, :resume, :toggle, :step, :speed, :rtf, :volume, :params, :stop)
+const LIVE_COMMANDS = (:pause, :resume, :toggle, :step, :speed, :rtf, :volume, :params, :shape,
+                       :stop)
 
 """
     LiveRunner
@@ -139,6 +140,9 @@ may already apply to those steps):
 - `:params` — new model constants (`arg::Params`) from the next step on (the kept factorisation
   is discarded); the history keeps the snapshots, [`live_run`](@ref) reports the constants in
   use when it is called,
+- `:shape` — `:sphere` or `:free`: switch the spherical shape constraint (`Options.shape`) from
+  the next step on (the next equilibrium projects the shape onto a sphere, or lets it deform
+  freely again); [`live_run`](@ref) reports the options in use when it is called,
 - `:stop` — stop the task (see also [`stop_live!`](@ref)).
 Returns `false` (and does nothing) if the task has already ended.
 """
@@ -156,6 +160,8 @@ function send_command!(r::LiveRunner, cmd::Symbol, arg=nothing)
         arg isa Params || throw(ArgumentError(":params needs a Params"))
         all(k -> isfinite(getfield(arg, k)), fieldnames(Params)) ||
             throw(ArgumentError(":params: all constants must be finite"))
+    elseif cmd === :shape
+        arg in (:free, :sphere) || throw(ArgumentError(":shape needs :free or :sphere"))
     elseif cmd === :volume
         arg isa VolumeSchedule || throw(ArgumentError(":volume needs a VolumeSchedule"))
         (isfinite(arg.V0rest) && arg.V0rest > 0 && isfinite(arg.V0grad) && arg.V0grad >= 0 &&
@@ -339,6 +345,9 @@ function _handle!(r::LiveRunner, ctl::_LiveControl, cmd::Pair{Symbol,Any})
         rate_only = old.V0grad > 0 && arg.V0grad > 0 && old.V0rest == arg.V0rest &&
                     old.V0thresh == arg.V0thresh
         rate_only || (r.state.V0 = ctl.sched.V0rest)
+    elseif c === :shape
+        r.state.opts = Options(r.state.opts; shape=arg::Symbol)
+        invalidate_factorization!(r.state)
     elseif c === :params
         r.state.params = arg::Params
         @atomic r.params = r.state.params

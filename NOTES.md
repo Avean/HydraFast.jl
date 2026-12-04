@@ -315,6 +315,37 @@ Requested by the user after M1–M6:
     on purpose.
   - GUI probe of the fixes 10/10.
 
+## Spherical shape constraint (`Options(shape = :sphere)`, done)
+
+Requested by the user (variant A: nodes slide on a sphere of radius R centred at the origin;
+the energy is minimised over R and the positions on the sphere).
+
+- `src/sphere.jl`: Newton in tangential coordinates + R with the retraction
+  xᵢ ← (R + δR)·normalize(uᵢ + dᵢ/R); reduced Hessian with the curvature term −(gᵢ·uᵢ)/R and the
+  mixed term; rotations fixed by holding node 1 and one direction of the node closest to 90°
+  from it (near-ties to the lowest index, so round-off does not change the gauge). The projected
+  tangential block reuses the pattern, symbolic factorisation and allocation-free CHOLMOD calls
+  of S; R and the volume term are a 2-column border. Penalty and volume constraint; all
+  integrators, adaptive Δt; live command `:shape`; viewer toggle "spherical".
+- Measured (this machine, 1 thread, 1 BLAS thread):
+  - from the reference sphere (monopole, icosphere 2/3): 6 iterations (penalty), 7 (constraint);
+    radii equal to 1e-15; E = 18.48 on the sphere vs 17.84 free (icosphere 3; free radii
+    1.056–1.239, sphere R = 1.1344);
+  - one Newton step from a perturbed equilibrium: residual 1.1 / 1.2e-2 / 1.2e-4 for
+    perturbations 1e-2 / 1e-3 / 1e-4 (quadratic), tested;
+  - 10 242 nodes, six consecutive solves (V0 + 0.01k): free 1.12–1.15 s, sphere 1.17–1.19 s,
+    both 12 Newton iterations (sphere: 3 triangular solves per iteration instead of 2, slightly
+    cheaper factorisations). The first version tested |∂E/∂R| < gtol (a sum over all nodes)
+    and needed one more iteration per solve (+35 %); the criterion is now the mean radial force
+    (∂E/∂R)/N, comparable with the per-component free criterion.
+  - Allocations: as full Newton (CHOLMOD workspace; 6.45 MB per Euler step at 2562 nodes vs
+    6.46 MB free); chord Newton is not used with the sphere.
+- Tests: `test/test_sphere.jl` (stationarity from an independent gradient, local minimality,
+  quadratic convergence for penalty and constraint, projection of the start, rotated mesh,
+  Euler/Heun/TR-BDF2/adaptive/constraint runs through sawtooth resets stay spherical, large η
+  approaches the constrained radius), `test_live_controls.jl` (`:shape` on and off while
+  running), GUI self-check (toggle → all nodes on one sphere).
+
 ## Needs manual check on the user's PC
 
 - GUI viewer (`julia --project=examples -t 7,1 examples/live_viewer.jl 5`): look and layout of the
@@ -327,6 +358,8 @@ Requested by the user after M1–M6:
   (Enter is not needed), "Start new run", "Reset", "Save formula", "Apply to the running
   simulation", the target-volume slider and sawtooth toggle, the axes; whether the left panel
   fits the screen (window 1700×950 at 100 % scaling).
+- Spherical shape toggle by hand (run panel "shape → spherical"): switching on and off while a
+  run goes, and how the ψ pattern looks on the sphere.
 
 ## Open questions for the user
 

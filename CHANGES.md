@@ -65,6 +65,20 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
   ‖∇ΣG − p∇V‖∞ < gtol and |V − V0| ≤ gtol·max(1, |V0|). Works with full and chord Newton, all
   integrators and adaptive Δt. As η → ∞ the penalty solution converges to it (η(V0 − V) → p,
   x error O(1/η); `test/test_constraint.jl`). The TR-BDF2 stage energies use the same constraint.
+- `shape = :sphere` (requested by the user after M6; no reference counterpart): the shape is
+  constrained to a sphere centred at the origin. Every node stays on |x| = R and the equilibrium
+  minimises the same energy (penalty or volume constraint) over R and the node positions on the
+  sphere; the ψ dynamics are unchanged. Newton in tangential coordinates plus R with the
+  retraction xᵢ ← (R + δR)·normalize(uᵢ + dᵢ/R) and the reduced (Riemannian) Hessian including
+  the sphere's curvature term −(gᵢ·uᵢ)/R; the three rotations are fixed by holding node 1 and
+  one direction of a second node (energy unchanged, see `src/sphere.jl`). The tangential block
+  is written into the Hessian matrix in place (same pattern and symbolic factorisation); R and
+  the volume term are a two-column border (2×2 Schur complement). Converged when every
+  tangential force component and the mean radial force (∂E/∂R)/N are below gtol. With
+  `volume = :constraint`, R is rescaled after each step so that V = V0 exactly. Positions not
+  on such a sphere are first projected onto |x| = mean |xᵢ|. Always full Newton (`newton` is
+  ignored). Quadratic convergence and minimality are tested (`test/test_sphere.jl`); live
+  switching with the runner command `:shape`.
 - `volume_formula = :legacy_abs` (see "Numerical" above): reference Σ|det|/6, which
   overestimates V for surfaces that are not star-shaped with respect to the origin (e.g. a
   dimple) and is not translation invariant; kept only for comparison.
@@ -153,3 +167,5 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
     fixed steps of the given Δt with any options).
   - 3D axes with ticks through the origin and the size of the shape (x/y/z extent, largest
     radius) in the overlay.
+  - "spherical" toggle in the run panel: switches `shape = :sphere` on or off while the
+    simulation runs (`:shape` command); new runs and Reset use the toggle's setting.
