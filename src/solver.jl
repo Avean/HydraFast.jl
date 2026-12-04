@@ -253,6 +253,10 @@ end
 Minimise `E(x; ψ, V0)` (or `Σ G_k(W_k) + η/2 (V0 − V)²` for a face model) over `x`, starting
 from `state.x` (updated in place), until ‖∇E‖∞ < `opts.gtol`. `opts.newton` selects full or
 chord Newton (see `src/solver.jl`); the assembly uses the threads `state` was created with.
+
+With `opts.volume = :constraint`: minimise `Σ G_k(W_k)` subject to `V(x) = V0` (Lagrange
+multiplier, bordered Newton system); converged when ‖∇ΣG − p∇V‖∞ < `opts.gtol` and
+|V − V0| ≤ `opts.gtol`·max(1, |V0|). The multiplier (pressure) is stored in `state.p`.
 """
 function solve_equilibrium!(st::SimState, ψ::AbstractVector{<:Real}, V0::Real; opts::Options=st.opts)
     @inbounds for k in eachindex(ψ)
@@ -262,14 +266,15 @@ function solve_equilibrium!(st::SimState, ψ::AbstractVector{<:Real}, V0::Real; 
 end
 
 function solve_equilibrium!(st::SimState, fm::FaceModel, V0::Real; opts::Options=st.opts)
-    opts.volume === :penalty || error("volume = :$(opts.volume) is not implemented yet")
     s = st.solver
     V0f = Float64(V0)
     if V0f < s.V0_last               # sawtooth reset: the kept Hessian and shift are far off
         s.factor_valid = false
     end
     s.V0_last = V0f
-    if opts.newton === :chord
+    if opts.volume === :constraint
+        return _solve_constraint!(st, fm, V0f, opts)
+    elseif opts.newton === :chord
         return _chord_penalty!(st, fm, V0f, opts)
     else
         return _newton_penalty!(st, fm, V0f, opts)
@@ -637,4 +642,185 @@ function _chord_penalty!(st::SimState, fm::FaceModel, V0::Float64, opts::Options
     end
     error(@sprintf("chord Newton did not converge in %d iterations (‖∇E‖∞ = %.3e)",
                    opts.maxit, stats.residual))
+end
+
+# ---------------------------------------------------------------------------------------------
+# Exact volume constraint (M6.2, `volume = :constraint`)
+# ---------------------------------------------------------------------------------------------
+#
+# min Σ G_k(W_k(x)) subject to V(x) = V0. Lagrangian L = ΣG − p (V − V0): the multiplier p is
+# the pressure (the penalty's η(V0 − V) in the limit η → ∞). KKT conditions
+#     r = ∇ΣG − p∇V = 0,   h = V − V0 = 0.
+# Newton on (x, p) gives the bordered system
+#     [ H_L   −∇V ] [dx]   [ −r ]
+#     [ −∇Vᵀ   0  ] [dp] = [  h ],     H_L = Σ[G'∇²W + G''∇W∇Wᵀ] − p∇²V   (assemble! with c = p).
+# The first block row is augmented with η∇V(∇Vᵀdx + h) = 0 (zero by the second row), so the
+# matrix becomes the penalty one, H̃ = H_L + η∇V∇Vᵀ: it is factorised exactly as in the penalty
+# solver (CHOLMOD on H_L + μI with the adaptive shift, Sherman–Morrison for the rank-one term),
+# and F⁻¹∇V, already kept with the factorisation, also serves the border:
+#     u  = H̃⁻¹(−r − ηh∇V),   w = H̃⁻¹∇V = F⁻¹∇V / (1 + η∇VᵀF⁻¹∇V),
+#     dp = (−h − ∇Vᵀu) / (∇Vᵀw),   dx = u + w·dp.
+# One triangular solve per iteration, the same cost as the penalty Newton step.
+# Line search: Armijo on the augmented Lagrangian φ(y) = ΣG(y) − p⁺(V(y) − V0) + η/2 (V(y) − V0)²
+# with p⁺ = p + dp. The first block row gives ∇φ(x) = −H̃dx, so dx is a descent direction of φ;
+# a step t moves (x, p) to (x + t·dx, p + t·dp).
+# Chord Newton (`newton = :chord`): the factorisation and ∇V_f of an earlier point are kept as
+# for the penalty (same refactor rules; the contraction is measured on ∇φ at the current p).
+# Converged when ‖r‖∞ < gtol and |V − V0| ≤ gtol·max(1, |V0|). The multiplier of the solution is
+# stored in `state.p`; the first estimate of each solve is the least-squares multiplier
+# argmin_p ‖∇ΣG − p∇V‖ at the start point.
+
+_merit(EG::Float64, V::Float64, V0::Float64, p::Float64, η::Float64) =
+    EG - p * (V - V0) + η / 2 * (V - V0)^2
+
+# ‖g + a·gV‖₂ without temporaries (∇φ at the current p with a = η(V − V0)).
+function _shifted_norm(g::Vector{Float64}, a::Float64, gV::Vector{Float64})
+    s = 0.0
+    @inbounds @simd for i in eachindex(g)
+        v = g[i] + a * gV[i]
+        s += v * v
+    end
+    return sqrt(s)
+end
+
+# Bordered direction with the kept factorisation (border and augmentation use ∇V_f, which is
+# ∇V(x) right after a factorisation at x): s.g = r at x, h = V(x) − V0. Fills s.dx, returns dp.
+function _constraint_direction!(s::EquilibriumSolver, η::Float64, h::Float64, stats::SolveStats)
+    t0 = time_ns()
+    rhs = s.rhs
+    @. rhs = -s.g - (η * h) * s.gVf
+    _project_rigid!(rhs, s.Q)
+    u0 = s.F \ rhs
+    stats.solves += 1
+    γ = η * dot(s.gVf, u0) / s.smden
+    u = s.u
+    @. u = u0 - γ * s.FgV                         # H̃⁻¹ rhs
+    gw = dot(s.gVf, s.FgV) / s.smden              # ∇V_fᵀ H̃⁻¹ ∇V_f > 0
+    dp = (-h - dot(s.gVf, u)) / gw
+    a = dp / s.smden
+    @. s.dx = u + a * s.FgV
+    stats.t_solve += (time_ns() - t0) * 1e-9
+    return dp
+end
+
+# Step along s.dx (dp for the multiplier) from (x, p); EG, V at x, asm.gV = ∇V(x). The full step
+# is evaluated with the gradient. With `backtrack = false` (chord) only the full step is tried:
+# returns (false, …) with x unchanged if it is not a descent step or fails the Armijo test
+# (asm then holds the gradient at the trial point). Returns (accepted, t, p_new, EG_new, V_new)
+# and sets s.g = r at the new point.
+function _constraint_step!(st::SimState, fm::FaceModel, V0::Float64, p::Float64, dp::Float64,
+                           EG::Float64, V::Float64, stats::SolveStats, backtrack::Bool)
+    s = st.solver
+    asm = s.asm
+    η = st.params.η
+    x = st.x
+    g = s.g
+    d = s.dx
+    xt = s.xt
+    h = V - V0
+    pn = p + dp
+    φ = _merit(EG, V, V0, pn, η)
+    a = η * h - dp                                # ∇φ(x) = g + a·∇V(x)
+    slope = dot(g, d) + a * dot(asm.gV, d)
+    if !(slope < 0)
+        backtrack || return false, 0.0, p, EG, V
+        @. d = -(g + a * asm.gV)                  # steepest descent of φ (round-off safeguard)
+        slope = -dot(d, d)
+    end
+    @. xt = x + d
+    t0 = time_ns()
+    EGt, Vt = assemble_gradient!(asm, st.mesh, fm, xt)
+    stats.gradients += 1
+    stats.t_assembly += (time_ns() - t0) * 1e-9
+    if _armijo(_merit(EGt, Vt, V0, pn, η), φ, 1.0, slope)
+        copyto!(x, xt)
+        @. g = asm.g - pn * asm.gV
+        return true, 1.0, pn, EGt, Vt
+    end
+    backtrack || return false, 0.0, p, EG, V
+    t = 0.5
+    t1 = time_ns()
+    while true
+        @. xt = x + t * d
+        EGt, Vt = energy_volume(asm, st.mesh, fm, xt)
+        stats.energies += 1
+        (_armijo(_merit(EGt, Vt, V0, pn, η), φ, t, slope) || t <= 1e-12) && break
+        t /= 2
+    end
+    copyto!(x, xt)
+    pt = p + t * dp
+    EG2, V2 = assemble_gradient!(asm, st.mesh, fm, x)
+    stats.gradients += 1
+    stats.t_assembly += (time_ns() - t1) * 1e-9
+    @. g = asm.g - pt * asm.gV
+    return true, t, pt, EG2, V2
+end
+
+function _solve_constraint!(st::SimState, fm::FaceModel, V0::Float64, opts::Options)
+    s = st.solver
+    asm = s.asm
+    mesh = st.mesh
+    η = st.params.η
+    x = st.x
+    g = s.g
+    chord = opts.newton === :chord
+    stats = SolveStats()
+    s.chord_count = 0
+    Vtol = opts.gtol * max(1.0, abs(V0))
+    t0 = time_ns()
+    EG, V = assemble_gradient!(asm, mesh, fm, x)
+    stats.gradients += 1
+    stats.t_assembly += (time_ns() - t0) * 1e-9
+    p = dot(asm.gV, asm.g) / dot(asm.gV, asm.gV)  # least-squares multiplier at x
+    @. g = asm.g - p * asm.gV
+    refactor = !chord || !s.factor_valid
+    gnorm = _shifted_norm(g, η * (V - V0), asm.gV)
+    it = 0
+    while true
+        h = V - V0
+        res = maximum(abs, g)
+        stats.residual = res
+        if res < opts.gtol && abs(h) <= Vtol
+            stats.iterations = it
+            stats.shift = s.μ
+            st.p = p
+            return stats
+        end
+        it == opts.maxit && break
+        it += 1
+        fresh = false
+        if refactor || !chord || s.chord_count >= opts.chord_max
+            t1 = time_ns()
+            EG, V = assemble!(asm, mesh, fm, x, p)  # Hessian of the Lagrangian at (x, p)
+            stats.hessians += 1
+            stats.t_assembly += (time_ns() - t1) * 1e-9
+            @. g = asm.g - p * asm.gV
+            h = V - V0
+            _factorize!(s, η, x, stats)
+            gnorm = _shifted_norm(g, η * h, asm.gV)
+            refactor = false
+            fresh = true
+        end
+        dp = _constraint_direction!(s, η, h, stats)
+        if fresh
+            _, t, p, EG, V = _constraint_step!(st, fm, V0, p, dp, EG, V, stats, true)
+            t < 1 && (refactor = true)            # far from the solution: stay with Newton
+        else
+            stats.chord_steps += 1
+            s.chord_count += 1
+            ok, _, pn, EGn, Vn = _constraint_step!(st, fm, V0, p, dp, EG, V, stats, false)
+            if !ok                                # x unchanged; Newton step from here
+                refactor = true
+                it -= 1                           # not a step
+                continue
+            end
+            p, EG, V = pn, EGn, Vn
+        end
+        gn = _shifted_norm(g, η * (V - V0), asm.gV)
+        gn > opts.chord_rate * gnorm && (refactor = true)
+        gnorm = gn
+    end
+    st.p = p
+    error(@sprintf("constrained Newton did not converge in %d iterations (‖r‖∞ = %.3e, V − V0 = %.3e)",
+                   opts.maxit, stats.residual, V - V0))
 end

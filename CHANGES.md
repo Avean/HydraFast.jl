@@ -18,6 +18,48 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
   it equals the reference `SphereVolume` (Σ|det|/6) for star-shaped surfaces.
   `volume_formula=:legacy_abs` uses the reference formula.
 
+## Equilibrium solver (M2; same model and stopping criterion)
+
+- `newton = :chord` (modified Newton): the Cholesky factorisation of
+  S + μI + η∇V∇Vᵀ is kept across iterations, solves and time steps; iterations use fresh
+  gradients and one triangular solve. Refactor when ‖g_{k+1}‖₂/‖g_k‖₂ > `chord_rate` (0.5),
+  after `chord_max` (8) chord iterations in a solve, after a V0 decrease (sawtooth reset), or
+  when a chord step is not a descent step or fails the Armijo test. Same stopping criterion
+  ‖∇E‖∞ < gtol, so results agree with full Newton within the solver tolerance (IC_Even160,
+  50 legacy steps: positions 1.8e-10 after rigid alignment, ψ 3e-11; with V0grad = 20:
+  4.1e-10 / 5e-11; the reference trajectories pass with `newton = :chord`). The chord
+  right-hand side is projected onto the complement of the rigid motions of the factorisation
+  point (the energy is invariant under them; this changes x only by a rigid motion of size
+  ≈ round-off).
+- Shift: before each factorisation the curvature of the rigid modes, λ_min(QᵀSQ), is estimated
+  and the first shift is at least 1.5·max(0, −λ_min) (fewer failed factorisation attempts after
+  a jump of V0).
+- Fill-reducing ordering: METIS nested dissection or AMD, whichever gives the smaller factor
+  (`EquilibriumSolver(asm; ordering=:auto)`).
+- Threaded assembly (`threads`): owner-computes partition of the nodes; S, g, ∇V bitwise
+  identical to the serial assembly; energy and volume sums differ by round-off.
+
+## Model options (M6; defaults unchanged)
+
+- `source = :density`: ψ source σ0·W_k/A0_k (strain-energy density) instead of the reference
+  σ0·W_k, which scales with the triangle area (≈ 4× smaller per refinement level). With
+  `:density` the source and the ψ dynamics are mesh-independent (`test/test_m6.jl`).
+  σ0 is not rescaled: on the reference meshes (unit sphere, median A0_k = 0.080 for IC_Even81,
+  0.041 for IC_Even160) `:density` makes the source ≈ 12× / 25× larger than the reference one.
+- `volume = :constraint`: exact volume constraint V(x) = V0 with a Lagrange multiplier p
+  (pressure, stored in `SimState.p`) instead of the penalty η/2 (V0 − V)², which leaves V about
+  3% below V0 (Monopole IC: V/V0 − 1 = −2.6% to −3.1% on icosphere(3)/(4), −3.5% after 50 legacy
+  steps on IC_Even160). Newton on (x, p) with
+  the bordered system; the block H_L is augmented with η∇V∇Vᵀ so the penalty factorisation and
+  Sherman–Morrison data are reused (one triangular solve per iteration, same cost as the
+  penalty); Armijo line search on the augmented Lagrangian. Converged when
+  ‖∇ΣG − p∇V‖∞ < gtol and |V − V0| ≤ gtol·max(1, |V0|). Works with full and chord Newton, all
+  integrators and adaptive Δt. As η → ∞ the penalty solution converges to it (η(V0 − V) → p,
+  x error O(1/η); `test/test_constraint.jl`). The TR-BDF2 stage energies use the same constraint.
+- `volume_formula = :legacy_abs` (see "Numerical" above): reference Σ|det|/6, which
+  overestimates V for surfaces that are not star-shaped with respect to the origin (e.g. a
+  dimple) and is not translation invariant; kept only for comparison.
+
 ## Output and conventions
 
 - `Snapshot.V0` is the target volume used in the equilibrium solve that produced the snapshot

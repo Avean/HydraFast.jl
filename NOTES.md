@@ -11,11 +11,11 @@ No git remote is configured, so the "push" step of CLAUDE.md is skipped (commits
 | Milestone | State |
 |---|---|
 | M1 core, legacy-exact | done |
-| M2 threads, chord Newton | – |
+| M2 threads, chord Newton | done (final benchmark table: see bench/results.md) |
 | M3 Heun, TR-BDF2, adaptive Δt | done |
 | M4 GUI viewer | done (needs visual check) |
 | M5 analytic element derivatives | done |
-| M6 model fixes behind flags | – |
+| M6 model fixes behind flags | done |
 
 ## M1 — core, legacy-exact (done)
 
@@ -164,6 +164,57 @@ Timings (i7-9700K, 1 thread, `bench/elements_bench.jl`, other jobs running, mini
 The analytic `assemble!` is dominated by the scatter (62–78 ns/face) and the always-zero rank-one
 term for `LinearFaces`; skipping that term and a 9-block position map reach 1.95 / 8.7 ms
 (≈ 5× vs AD) in a prototype (left to the assembly owner).
+
+## M2 — threads, chord Newton, benchmarks (done)
+
+Track A (separate worktree, merged): threaded assembly with an owner-computes node partition
+(bitwise equal to serial for S, g, ∇V; `Options(threads)`, at most ntris/256 tasks), chord
+Newton (`Options(newton=:chord)`, refactor rules of TASK.md, F \ ∇V cached per factorisation,
+rigid-mode projection of the chord right-hand side), rigid-mode curvature estimate for the
+first shift, METIS/AMD ordering (smaller factor wins), `bench/benchmarks.jl` + `bench/run_all.jl`
+(table and observations in `bench/results.md`).
+
+Targets (i7-9700K, preliminary run while other jobs were running, legacy Euler, Monopole IC):
+
+| case | full Newton | chord Newton | target |
+|---|---|---|---|
+| IC_Even160 | 1.4 ms/step | 0.4 ms/step | ≤ 5 ms |
+| icosphere(5), 10 242 nodes, BLAS 1 thread | 161–185 ms/step | 51–65 ms/step | ≤ 100 ms |
+
+Full Newton misses the 10 242-node target (two factorisations of ≈ 63 ms per step); chord
+Newton meets it (≈ 0.1 factorisations and 6.5 solves per step). Threaded Hessian assembly is
+4.5× faster with 8 threads, but the step is dominated by CHOLMOD (full) or by the triangular
+solves (chord). Use `BLAS.set_num_threads(1)` up to ≈ 10 000 nodes (4 BLAS threads are never
+clearly better there and much worse when the cores are busy).
+
+Chord vs full Newton (IC_Even160, 50 legacy steps): positions 1.8e-10 after Kabsch, ψ 3e-11
+(with V0grad = 20: 4.1e-10 / 5e-11). Default stays `newton = :full` (the M1-verified path);
+`:chord` is recommended for large meshes (README).
+
+Open points from M2
+- Final benchmark table on an idle machine: `julia --project=bench bench/run_all.jl --blas 1,4`
+  (listed under "Needs manual check").
+- `solve_equilibrium!` still allocates (≈ 14 MB per solve at 2562 nodes: `F \ rhs` returns a new
+  vector; CHOLMOD has no in-place solve for a Factor in Julia 1.11). Matters for GUI smoothness
+  (GC pauses, see M4).
+
+## M6 — model fixes behind flags (done)
+
+1. `source = :density` (σ0·W_k/A0_k): mean source over the faces at equilibrium is
+   mesh-independent within 5% on icosphere(2)–(4), while the legacy source drops ≈ 4× per level
+   (TASK.md: 0.162 → 0.041 → 0.010); the source-driven growth of the area-weighted mean ψ in a
+   Heun run is the same on icosphere(3) and (4) within 5% (`test/test_m6.jl`).
+2. `volume = :constraint`: bordered Newton on (x, p) reusing the penalty factorisation
+   (augmented with η∇V∇Vᵀ), one solve per iteration; works with full/chord Newton, all
+   integrators, adaptive Δt and the sawtooth (`test/test_constraint.jl`). |V − V0| ≤ 3e-10 (V0 ≈ 6.2)
+   over runs; the penalty leaves V 2.6–3.5% below V0. Penalty with η = 1e2/1e4/1e6 converges to
+   the constrained solution as O(1/η) (positions 1.7e-2 / 1.8e-4 / 2.0e-6, pressure
+   16.38 / 17.554 / 17.5662 vs p = 17.5664; icosphere(3)). Cost per step equal to the penalty
+   (icosphere(4), 20 steps: Euler full 35 vs 37 ms, chord 9.9 vs 11.1 ms; TR-BDF2 chord 16.6 vs
+   19.0 ms; same iteration counts within 3%).
+3. `volume_formula = :legacy_abs`: test with a dimpled sphere (polar cap mirrored inwards):
+   Σ|det|/6 − Σdet/6 = −2·Σ_{det<0} det/6 > 0, the signed volume is translation invariant, the
+   absolute one is not; both agree on star-shaped surfaces.
 
 ## Needs manual check on the user's PC
 

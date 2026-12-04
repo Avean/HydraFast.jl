@@ -76,6 +76,31 @@ run  = simulate(st, 20, 0.2; schedule=VolumeSchedule(st.V0))
 
 Model constants are in `Params()` (η = 100, κ0 = 5, κ1 = 50, σ0 = 20, α = 1, β = 5).
 
+Model fixes (M6, off by default): `source=:density` makes the ψ dynamics independent of the mesh
+resolution; `volume=:constraint` keeps V = V0 exactly (the penalty leaves V ≈ 3% below V0) and
+stores the pressure in `state.p`.
+
+```julia
+opts = Options(source=:density, volume=:constraint, integrator=:trbdf2, adaptive=true)
+st   = SimState(Mesh(X, tris), X, ψ0; opts=opts)
+run  = simulate(st, 2.0; saveat=0.1)           # adaptive Δt up to t = 2
+```
+
+### Performance
+
+For meshes beyond a few thousand nodes use chord Newton and threaded assembly, and keep BLAS
+single-threaded (CHOLMOD's supernodal factorisation does not profit from BLAS threads at these
+sizes and is much slower when the cores are busy):
+
+```julia
+using LinearAlgebra; BLAS.set_num_threads(1)
+opts = Options(newton=:chord, threads=0)          # julia -t 8
+```
+
+Measured on an i7-9700K (legacy Euler, Δt = 0.02, see `bench/results.md`): 160 nodes
+1.4 ms/step (full Newton) / 0.4 ms/step (chord); 10 242 nodes 161–185 ms/step (full) /
+51–65 ms/step (chord). Benchmarks: `julia --project=bench bench/run_all.jl --blas 1,4`.
+
 ## GUI viewer
 
 The viewer is a package extension on GLMakie (the core package does not load it). Start Julia
