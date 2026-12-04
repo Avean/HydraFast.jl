@@ -23,6 +23,7 @@ using Base.Threads
 
 include("params.jl")
 include("mesh.jl")
+include("types.jl")
 include("elements.jl")
 include("assembly.jl")
 include("solver.jl")
@@ -35,7 +36,7 @@ include("live.jl")
 export Params, Options, kappa, dkappa
 # mesh
 export Mesh, Spheroid, nnodes, ntris, ndofs, nodes_to_x, x_to_nodes
-export load_ic, read_off, icosphere, initial_psi, mesh_from_spheroid
+export load_ic, read_off, icosphere, initial_psi, node_angles, mesh_from_spheroid
 # elements and assembly
 export ADElements, AnalyticElements, SignedVolume, AbsVolume
 export element_energy, element_grad, element_hess, volume_grad, volume_hess

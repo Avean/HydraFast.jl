@@ -1,78 +1,4 @@
-# Run loop, V0 sawtooth, snapshots.
-
-"""
-    VolumeSchedule(V0rest; V0grad=0.0, V0thresh=V0rest+0.5)
-
-Target-volume sawtooth of `RunSimulation`: after each step
-`V0 ← V0 > V0thresh ? V0rest : V0 + Δt·V0grad`.
-"""
-Base.@kwdef struct VolumeSchedule
-    V0rest::Float64
-    V0grad::Float64 = 0.0
-    V0thresh::Float64 = V0rest + 0.5
-end
-VolumeSchedule(V0rest::Real; V0grad=0.0, V0thresh=V0rest + 0.5) =
-    VolumeSchedule(Float64(V0rest), Float64(V0grad), Float64(V0thresh))
-
-"""
-    StepStats
-
-Statistics of one time step.
-- `newton_its` — Newton/chord iterations summed over all stage solves,
-- `factorizations` — numeric factorisations in this step,
-- `solves` — equilibrium solves (stages) in this step,
-- `dt` — step size used,
-- `wall` — wall time of the step in seconds,
-- `rejected` — rejected attempts before this step (adaptive Δt),
-- `clamp_active` — ψ clamp changed at least one value,
-- `t_assembly`, `t_factor`, `t_solve` — summed timings in seconds.
-"""
-Base.@kwdef struct StepStats
-    newton_its::Int = 0
-    factorizations::Int = 0
-    solves::Int = 0
-    dt::Float64 = 0.0
-    wall::Float64 = 0.0
-    rejected::Int = 0
-    clamp_active::Bool = false
-    t_assembly::Float64 = 0.0
-    t_factor::Float64 = 0.0
-    t_solve::Float64 = 0.0
-end
-
-"""
-    Snapshot
-
-Immutable copy of the state for output and the GUI: time `t`, `step`, positions `x`
-(interleaved, owned copy), face values `ψ` (owned copy), target volume `V0`, volume `V`,
-and the [`StepStats`](@ref) of the step that produced it.
-"""
-struct Snapshot
-    t::Float64
-    step::Int
-    x::Vector{Float64}
-    ψ::Vector{Float64}
-    V0::Float64
-    V::Float64
-    stats::StepStats
-end
-
-# Snapshot(state::SimState, stats=StepStats()) — copy constructor, defined with the run loop.
-
-"""
-    Run
-
-Result of a simulation: mesh, parameters, options, snapshots (in time order), the volume
-schedule and the total wall time.
-"""
-struct Run
-    mesh::Mesh
-    params::Params
-    opts::Options
-    schedule::VolumeSchedule
-    snapshots::Vector{Snapshot}
-    runtime::Float64
-end
+# Run loop, V0 sawtooth, snapshots. (Types: src/types.jl.)
 
 """
     simulate(state::SimState, T::Integer, Δt; schedule, save_every=1, callback=nothing) -> Run
@@ -92,3 +18,42 @@ Equivalent of `Hydra_General.RunSimulation(InitialSphere, T, Δt; ...)`: the ref
 geometry and the initial positions are `X`; ψ starts at `ψ0`; `T` explicit Euler steps.
 """
 function run_simulation end
+
+function Snapshot(st::SimState, stats::StepStats=StepStats())
+    V = total_volume(st.solver.asm, st.mesh, st.x)
+    return Snapshot(st.t, st.step, copy(st.x), copy(st.ψ), st.V0_solved, V, stats)
+end
+
+function simulate(st::SimState, T::Integer, Δt::Real; schedule::VolumeSchedule=VolumeSchedule(st.V0),
+                  save_every::Integer=1, callback=nothing)
+    t0 = time_ns()
+    snaps = Snapshot[Snapshot(st)]
+    for n in 1:T
+        stats = step!(st, Δt, schedule)
+        if st.opts.verbose
+            @printf("step %d  t = %.4f  %d it  %d fact  %.1f ms\n", st.step, st.t,
+                    stats.newton_its, stats.factorizations, 1e3 * stats.wall)
+        end
+        stop = callback !== nothing && callback(st, stats) === false
+        if n % save_every == 0 || n == T || stop
+            push!(snaps, Snapshot(st, stats))
+        end
+        stop && break
+    end
+    return Run(st.mesh, st.params, st.opts, schedule, snaps, (time_ns() - t0) * 1e-9)
+end
+
+function run_simulation(X::AbstractMatrix, tris, ψ0::AbstractVector, T::Integer, Δt::Real;
+                        V0grad::Real=0.0, V0rest::Union{Nothing,Real}=nothing,
+                        V0thresh::Union{Nothing,Real}=nothing, params::Params=Params(),
+                        opts::Options=Options(), kwargs...)
+    mesh = Mesh(X, tris)
+    rest = V0rest === nothing ? reference_target_volume(mesh, opts) : Float64(V0rest)
+    thresh = V0thresh === nothing ? rest + 0.5 : Float64(V0thresh)
+    sched = VolumeSchedule(rest, Float64(V0grad), thresh)
+    st = SimState(mesh, X, ψ0; params=params, opts=opts, V0=rest)
+    return simulate(st, T, Δt; schedule=sched, kwargs...)
+end
+
+run_simulation(s::Spheroid, T::Integer, Δt::Real; kwargs...) =
+    run_simulation(Matrix{Float64}(s.Nodes), s.Triangles, s.Psivals, T, Δt; kwargs...)
