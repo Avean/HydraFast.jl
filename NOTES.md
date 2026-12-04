@@ -11,9 +11,9 @@ No git remote is configured, so the "push" step of CLAUDE.md is skipped (commits
 | Milestone | State |
 |---|---|
 | M1 core, legacy-exact | done |
-| M2 threads, chord Newton | done (final benchmark table: see bench/results.md) |
+| M2 threads, chord Newton | done (benchmark table: bench/results.md) |
 | M3 Heun, TR-BDF2, adaptive Δt | done |
-| M4 GUI viewer | done (needs visual check) |
+| M4 GUI viewer | done (visual check on the user's PC pending) |
 | M5 analytic element derivatives | done |
 | M6 model fixes behind flags | done |
 
@@ -106,7 +106,7 @@ Open points from M3
 - The Heun reference dominates `test_integrators.jl` time (≈ 30 s) and is sensitive to load.
 - The error estimate is unfiltered (fine here: not stiff; would matter for Phase 3).
 
-## M4 — GLMakie viewer (done; visual check pending)
+## M4 — GLMakie viewer (done; visual check on the user's PC pending)
 
 Live runner (`src/live.jl`): solver task on the default pool (`Threads.@spawn :default`),
 immutable snapshots published by an atomic pointer store into a "latest" slot (old frames are
@@ -124,21 +124,44 @@ Thread layout with `julia -t 7,1` (Julia 1.11.4): main thread tid 1 is the `:int
 `nthreads(:default) = 7`, solver task always on a `:default` thread (verified by the self-check).
 
 Frame intervals, `icosphere(5)` (10 242 nodes), camera spinning 45°/s, unattended self-check
-(`examples/gui_selfcheck.jl`, 19/19 checks), target 16.7 ms:
+(`examples/gui_selfcheck.jl 5 10 [chord|full]`, 19/19 checks each), target 16.7 ms, quiet
+machine (load 4–23 %), after the M4 verification fixes (ac6114e, c15efc7):
 
-| phase | frames | mean | p50 | p95 | p99 | max | > 33 ms |
-|---|---|---|---|---|---|---|---|
-| solver paused | 299 | 16.67 | 17.0 | 18.0 | 18.0 | 24.1 | 0 |
-| solver running (≈ 200 ms/step) | 517 | 19.36 | 17.0 | 60.9 | 75.8 | 118 | 28 |
-| recording MP4 while running | 148 | 19.0 | 16.9 | 18.2 | 104 | 127 | 6 |
-| replay playback | 179 | 16.67 | 17.0 | 18.0 | 18.1 | 19.0 | 0 |
+| phase | newton | frames | mean | p50 | p95 | p99 | max | > 33 ms | solver |
+|---|---|---|---|---|---|---|---|---|---|
+| solver paused | chord | 299 | 16.66 | 16.68 | 18.1 | 18.9 | 19.3 | 0 | |
+| solver running | chord | 596 | 16.76 | 16.96 | 18.0 | 19.0 | 62.0 | 2 | 25.5 steps/s |
+| recording MP4 while running | chord | 164 | 17.41 | 16.86 | 19.0 | 55.2 | 111 | 3 | |
+| replay playback | chord | 179 | 16.67 | 16.79 | 18.1 | 18.9 | 19.3 | 0 | |
+| solver running | full | 566 | 17.64 | 16.97 | 19.0 | 51.5 | 109 | 18 | 7.3 steps/s |
+| solver running, before the fixes (M4 verification) | full | 524 | – | – | 19.8 | 73.9 | 123 | 26 | ≈ 5 steps/s |
 
-The remaining stalls (≈ 5 % of frames while the solver runs) are GC pauses: in Julia 1.11 a
-`ccall` is not GC-safe, so a GC triggered while the solver is inside CHOLMOD waits for the
-factorisation, and the GUI thread waits at a safepoint. Mitigations: fewer allocations per step
-(M2) and an optional `GC.gc(false)` before the factorisation (tested in a scratch script:
-frames > 33 ms 18–21 → 2–7 per 10 s). The GUI does not slow the solver (200 vs 217–230 ms/step
-standalone at that time; measured with M1 solver while other jobs ran).
+With chord Newton (used by the examples) the view stays at 60 FPS while the solver runs
+(2 frames of 596 above 33 ms in 10 s). The remaining stalls are GC pauses: in Julia 1.11 a
+`ccall` is not GC-safe, so a GC triggered (by the GUI's own allocations or the snapshots) while
+the solver is inside CHOLMOD waits for the call to return, and the GUI thread waits at the
+safepoint (longest wait 45 ms = one factorisation). Chord Newton allocates nothing per step and
+factorises about once per 10 steps; full Newton still allocates 25 MB per step (CHOLMOD's
+workspace) and factorises twice per step (GC: 92 pauses with 0.70 s of safepoint waits per 10 s
+vs 44 pauses / 0.15 s with chord). The GUI does not slow the solver.
+
+Independent verification (separate agent, at d7f612d, before M2 was merged): design, threading
+and every command/close path PASS (headless stress tests: 6000 random commands from 4 threads,
+stop at awkward moments, injected solver errors, history thinning invariants; Windows priority
+and timer restored on every close path). It measured the stutter above (then: 294–313 MB/s
+allocated by the solver) and found four bugs, fixed in c15efc7:
+- MP4 recording took frames every 2–3 ticks (video 1.43× too fast) → fixed 1/fps grid with
+  2 ms tolerance (3 s recording: 83 frames at 30 fps);
+- `export_mp4` frames showed a stale overlay → overlay refreshed per exported frame;
+- the time slider could read past a history that the solver had just thinned (BoundsError)
+  → `live_history(r, i)` clamps `i`;
+- readers spinning on the history lock starved the solver (60 steps: 0.38 s → 10–13 s) → the
+  solver only uses `trylock` and buffers recorded snapshots while a reader holds the lock.
+Not changed (minor, listed for the user): ↑/↓ has no elevation clamp (the view turns upside
+down after passing the pole); the real-time throttle catches up after a stall (no backlog
+clamp); the speed slider shows "max" for an `rtf` that is not one of its values; the colormap
+menu does not follow `v.colormap[]` set from code; with `max_history = 10 000` the history can
+reach ≈ 4 GB at 10 242 nodes (lower `max_history` or `record_every` for long runs).
 
 ## M5 — analytic element derivatives (done)
 
@@ -174,29 +197,49 @@ rigid-mode projection of the chord right-hand side), rigid-mode curvature estima
 first shift, METIS/AMD ordering (smaller factor wins), `bench/benchmarks.jl` + `bench/run_all.jl`
 (table and observations in `bench/results.md`).
 
-Targets (i7-9700K, preliminary run while other jobs were running, legacy Euler, Monopole IC):
+Targets (i7-9700K, final run on an idle machine, `bench/results.md`, legacy Euler, Monopole IC,
+`-t 1`/`-t 8`, BLAS 1/4):
 
 | case | full Newton | chord Newton | target |
 |---|---|---|---|
-| IC_Even160 | 1.4 ms/step | 0.4 ms/step | ≤ 5 ms |
-| icosphere(5), 10 242 nodes, BLAS 1 thread | 161–185 ms/step | 51–65 ms/step | ≤ 100 ms |
+| IC_Even160 | 0.9–1.1 ms/step | 0.3 ms/step | ≤ 5 ms |
+| icosphere(5), 10 242 nodes | 131–138 ms/step | 42–46 ms/step | ≤ 100 ms |
+| icosphere(6), 40 962 nodes | 648–741 ms/step | 172–185 ms/step | – |
 
-Full Newton misses the 10 242-node target (two factorisations of ≈ 63 ms per step); chord
-Newton meets it (≈ 0.1 factorisations and 6.5 solves per step). Threaded Hessian assembly is
-4.5× faster with 8 threads, but the step is dominated by CHOLMOD (full) or by the triangular
-solves (chord). Use `BLAS.set_num_threads(1)` up to ≈ 10 000 nodes (4 BLAS threads are never
-clearly better there and much worse when the cores are busy).
+Full Newton misses the 10 242-node target (two factorisations of ≈ 53 ms per step); chord
+Newton meets it (≈ 0.1 factorisations and 6.5 solves per step). Threaded assembly: 10.2 → 4.3 ms
+per step at 10 242 nodes with 8 threads, but the step is dominated by CHOLMOD (full) or by the
+triangular solves (chord). Use `BLAS.set_num_threads(1)` up to ≈ 10 000 nodes (4 BLAS threads
+change little on an idle machine and were much slower when the cores were busy).
 
 Chord vs full Newton (IC_Even160, 50 legacy steps): positions 1.8e-10 after Kabsch, ψ 3e-11
 (with V0grad = 20: 4.1e-10 / 5e-11). Default stays `newton = :full` (the M1-verified path);
 `:chord` is recommended for large meshes (README).
 
+Independent verification (separate agent, at 132fb65): all M2 criteria PASS. Threaded assembly
+bitwise equal to serial for S, g, ∇V (energy 2.8e-15, volume 2.0e-14 relative, `-t 8`); the
+refactor rules replayed from an instrumented log with zero violations over ≈ 500 solves
+(sawtooth resets, Heun, TR-BDF2 stages, adaptive with rejections, non-default chord settings);
+counted CHOLMOD solves equal `SolveStats.solves`; the legacy references pass with chord Newton for
+IC_Even81 and IC_Even160. Benchmarks on a quiet machine (load 4–23 %, BLAS 1, ms/step):
+
+| case | full, `-t 1` | full, `-t 8` | chord, `-t 1` | chord, `-t 8` | target |
+|---|---|---|---|---|---|
+| IC_Even160 | 1.00 | 1.03 | 0.29 | 0.30 | ≤ 5 |
+| icosphere(5), 10 242 nodes | 148–153 | 142–147 | 46–47 | 43–46 | ≤ 100 |
+
+With a fast V0 sawtooth the chord target is not met (40 steps, `-t 8`: V0grad = 5: 74 ms/step;
+reference V0grad = 20: 179 ms/step with 1.9 factorisations per step; full Newton 225 / 331 ms).
+
 Open points from M2
-- Final benchmark table on an idle machine: `julia --project=bench bench/run_all.jl --blas 1,4`
-  (listed under "Needs manual check").
-- `solve_equilibrium!` still allocates (≈ 14 MB per solve at 2562 nodes: `F \ rhs` returns a new
-  vector; CHOLMOD has no in-place solve for a Factor in Julia 1.11). Matters for GUI smoothness
-  (GC pauses, see M4).
+- (Done) `bench/results.md` regenerated on an idle machine after all changes (18:21).
+- (Fixed after M6) Solver allocations: the factorisation copied S into a new CHOLMOD matrix at
+  every call and every solve allocated four vectors (10 242 nodes: 49 MB per full-Newton step,
+  5.5 MB per chord step). Now a persistent CHOLMOD copy of S and `cholmod_l_solve2` with reused
+  arrays: chord 0 bytes per step, full Newton 25 MB per step (CHOLMOD's own workspace of the
+  supernodal factorisation, not avoidable from Julia).
+- Shift start from the rigid-mode curvature and the METIS/AMD choice change the Newton iterates
+  (not the converged results) and have no `Options` switch.
 
 ## M6 — model fixes behind flags (done)
 
@@ -206,8 +249,9 @@ Open points from M2
    Heun run is the same on icosphere(3) and (4) within 5% (`test/test_m6.jl`).
 2. `volume = :constraint`: bordered Newton on (x, p) reusing the penalty factorisation
    (augmented with η∇V∇Vᵀ), one solve per iteration; works with full/chord Newton, all
-   integrators, adaptive Δt and the sawtooth (`test/test_constraint.jl`). |V − V0| ≤ 3e-10 (V0 ≈ 6.2)
-   over runs; the penalty leaves V 2.6–3.5% below V0. Penalty with η = 1e2/1e4/1e6 converges to
+   integrators, adaptive Δt and the sawtooth (`test/test_constraint.jl`). |V − V0| ≤ 4e-11·V0 at
+   snapshots and ≤ 1.1e-10·V0 in intermediate stage solves (stopping test
+   |V − V0| ≤ gtol·max(1, |V0|)); the penalty leaves V 2.6–3.5% below V0. Penalty with η = 1e2/1e4/1e6 converges to
    the constrained solution as O(1/η) (positions 1.7e-2 / 1.8e-4 / 2.0e-6, pressure
    16.38 / 17.554 / 17.5662 vs p = 17.5664; icosphere(3)). Cost per step equal to the penalty
    (icosphere(4), 20 steps: Euler full 35 vs 37 ms, chord 9.9 vs 11.1 ms; TR-BDF2 chord 16.6 vs
@@ -216,22 +260,33 @@ Open points from M2
    Σ|det|/6 − Σdet/6 = −2·Σ_{det<0} det/6 > 0, the signed volume is translation invariant, the
    absolute one is not; both agree on star-shaped surfaces.
 
+Independent verification (separate agent, at 132fb65): all M6 criteria PASS. The bordered
+system re-derived and checked against a dense solve (7e-14), merit slope against finite
+differences, KKT residual ≤ 9.9e-9 at convergence, the constrained solution independent of η
+(η = 0 … 1e6 to 5e-11), cost equal to the penalty; the density source and the dimple test
+discriminate (legacy: source ratio 15.5 and ψ-growth ratio 3.92, both rejected by the tests).
+Bug found and fixed (ac6114e): with `:legacy_abs` on a shape with det < 0 (origin outside the
+surface) chord Newton and the constraint did not converge, because their right-hand sides
+were projected off the rigid motions, under which Σ|det|/6 is not invariant
+(`test/test_noalloc.jl`).
+
 ## Needs manual check on the user's PC
 
 - GUI viewer (`julia --project=examples -t 7,1 examples/live_viewer.jl 5`): look and layout of the
   panel, colour bar and overlay (also on HiDPI), feel of mouse rotate/pan/zoom, clicking the
   buttons/menu/toggles by hand, smoothness while the solver runs (frame time is shown in the
-  overlay), PNG/MP4 quality (`examples/gui_selfcheck.jl` writes them to `out/gui_selfcheck/`).
+  overlay), PNG/MP4 quality and playback speed (`examples/gui_selfcheck.jl` writes them to
+  `out/gui_selfcheck/`, with `summary_chord_newton.txt` / `summary_full_newton.txt` from the last
+  unattended runs), the direction of ↑/↓ and the upside-down view after passing a pole.
 
 ## Open questions for the user
 
 - Default equilibrium solver: keep `newton = :full` (current default, the path verified in M1)
-  or switch to `newton = :chord`? Chord Newton meets the 10 242-node target (51–65 vs
-  161–185 ms/step), stops at the same ‖∇E‖∞ < 1e-8, passes all reference tests (Track A ran the
+  or switch to `newton = :chord`? Chord Newton meets the 10 242-node target (42–46 vs
+  131–138 ms/step), stops at the same ‖∇E‖∞ < 1e-8, passes all reference tests (Track A ran the
   whole suite with `:chord` as the default: only an assertion specific to full Newton failed), and
   differs from full Newton by ≈ 1e-10 in positions. Since it changes results at that level, the
   default was left unchanged.
-
 - Adaptive TR-BDF2 with a V0 sawtooth (`V0grad > 0`): should the stages use V0 at the stage
   times (`stage_V0 = :stage`, second order, ≈ 3× fewer solves for 25× smaller error in the
   test above) instead of V0 from the start of the step (`:start`, current default, matches the

@@ -98,8 +98,9 @@ opts = Options(newton=:chord, threads=0)          # julia -t 8
 ```
 
 Measured on an i7-9700K (legacy Euler, Δt = 0.02, see `bench/results.md`): 160 nodes
-1.4 ms/step (full Newton) / 0.4 ms/step (chord); 10 242 nodes 161–185 ms/step (full) /
-51–65 ms/step (chord). Benchmarks: `julia --project=bench bench/run_all.jl --blas 1,4`.
+0.9–1.1 ms/step (full Newton) / 0.3 ms/step (chord); 10 242 nodes 131–138 ms/step (full) /
+42–46 ms/step (chord); 40 962 nodes 0.65–0.74 s/step (full) / 0.17–0.18 s/step (chord). With
+chord Newton a step allocates no memory, which keeps the GUI free of GC pauses. Benchmarks: `julia --project=bench bench/run_all.jl --blas 1,4`.
 
 ## GUI viewer
 
