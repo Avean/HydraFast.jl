@@ -106,18 +106,19 @@ deriv_tol(g0inv) = 1e-12 * max(1.0, cond(inv(g0inv)) / 100)
     cases = element_cases(Xoshiro(20240611), 200)
     worst = Dict{String,NTuple{2,Float64}}()
     exact = true
+    _, gW1, HW1 = element_hess(AN, cases[1][2], cases[1][3], cases[1][4])
+    @test gW1 isa SVector{9,Float64}
+    @test HW1 isa SMatrix{9,9,Float64,81}
     for (name, y, g0inv, A0) in cases
         W, gW, HW = element_hess(AN, y, g0inv, A0)
         Wg, gWg = element_grad(AN, y, g0inv, A0)
         Wd, gWd, HWd = element_hess(AD, y, g0inv, A0)
-        @test gW isa SVector{9,Float64}
-        @test HW isa SMatrix{9,9,Float64,81}
         # W is bit-identical on every path; the Hessian is exactly symmetric
-        exact &= W == element_energy(y, g0inv, A0) == Wg == Wd
+        exact &= W === element_energy(y, g0inv, A0) === Wg === Wd
         exact &= gWg == gW
         exact &= HW == HW'
         tol = deriv_tol(g0inv)
-        eg, eh = worst_g, worst_h = get(worst, name, (0.0, 0.0))
+        eg, eh = get(worst, name, (0.0, 0.0))
         worst[name] = (max(eg, relerr(gW, gWd) / tol), max(eh, relerr(HW, HWd) / tol))
     end
     @test exact
