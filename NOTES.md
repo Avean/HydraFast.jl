@@ -291,6 +291,29 @@ Requested by the user after M1–M6:
   above 25 ms, so the panel and the axes cost nothing measurable. (In one self-check run the
   paused and replay phases showed p95 ≈ 30 ms while the user was working on the machine; the
   same build measured alone gave the numbers above.)
+- Independent review of this work (subagent; it read the diff and ran its own probes): no way
+  out of the formula sandbox found; ψ face order, Legendre formulas, adaptive live steps and the
+  viewer's restart state machine checked. Fixed after it:
+  - continuing a saved run (`psi = "file"`) solved its first step with the V0 of the last
+    snapshot again (the sawtooth lagged by one step; with V0grad = 5 max |Δx| = 0.059 after 4
+    steps). Now the state is the one after the last step (V0, `V0_solved`, step number); tested
+    against uninterrupted fixed-step and adaptive runs, including a reset on the last step;
+  - a fresh start on a saved run's mesh took that run's rest volume (the V0 label showed 1.80×
+    while the run used 1.5×); now the start volume;
+  - volume widgets showed the nearest slider value (growth 0.2 while 0.3 ran; the next slider
+    move sent 0.2); they now show and keep the values in use. A new growth rate for a running
+    sawtooth no longer resets V0;
+  - a typed mesh path overrode the menu for good; a menu pick now clears it;
+  - "Apply" after a failed run claimed success; it now says the run stopped, "Reset" uses the
+    panel's constants (recovery from a failure caused by bad constants), and Apply / volume
+    changes are refused while a new run is being prepared (they would have gone to the old run);
+  - formulas: `rand` with arguments rejected (`rand(10^9)` allocated 8 GB per node), numbers
+    are Float64 (`10^20` gave 7.8e18), `ϕ`, `%`, `√`, `∛`, `Inf` accepted, evaluation errors
+    (`sqrt(-1)`) are `ArgumentError`s; `parse_params` accepts spaces around `=`.
+  - Not changed: a `:step` queued while paused runs after the commands already queued
+    (documented); "Save formula" writes to `examples/initial_conditions.txt` in the example,
+    on purpose.
+  - GUI probe of the fixes 10/10.
 
 ## Needs manual check on the user's PC
 

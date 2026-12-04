@@ -174,6 +174,8 @@ mutable struct _VolumeUI
     rate::Slider
     ratelabel::Label
     vref::Float64                        # volume of the reference configuration
+    V0val::Float64                       # rest/constant V0 in use (slider shows the nearest step)
+    gval::Float64                        # growth rate in use when oscillating
     updating::Bool                       # set while the widgets follow the runner (no commands)
 end
 
@@ -820,7 +822,9 @@ end
 
 function _refresh_mesh_menu!(v::HydraViewer)
     v.sui === nothing && return
+    path = _text(v.sui.mesh_path)              # new options re-select an entry: keep the path
     v.sui.mesh_menu.options[] = _mesh_options(v)
+    Makie.unsafe_set!(v.sui.mesh_path, path)
     return
 end
 
@@ -877,6 +881,7 @@ function _build_setup_panel!(v::HydraViewer, pos)
     if k === nothing && !occursin(r"^\s*icosphere"i, s.mesh)
         Makie.unsafe_set!(mpath, s.mesh)
     end
+    on(_ -> Makie.unsafe_set!(mpath, ""), mmenu.i_selected)      # a menu pick replaces a typed path
     # initial ψ: menu entries fill the formula field; the field is what is used
     popts = _psi_options(v)
     b = findfirst(p -> p.first == lowercase(strip(s.psi)), PSI_BUILTINS)
@@ -986,8 +991,13 @@ function _build_setup_panel!(v::HydraViewer, pos)
     on(bapply.clicks) do _
         _try(v, "model constants") do
             p = _consts_from_ui(v)
-            send_command!(v.runner, :params, p)
-            _message!(v, "model constants applied from the next step on")
+            if restart_pending(v)
+                _message!(v, "a new run is being prepared: apply the constants once it runs")
+            elseif send_command!(v.runner, :params, p)
+                _message!(v, "model constants applied from the next step on")
+            else
+                _message!(v, "the simulation has stopped: Reset or Start new run use these constants")
+            end
         end
     end
     on(bstart.clicks) do _
@@ -1079,9 +1089,15 @@ function _build_volume_panel!(v::HydraViewer, g, nextrow)
     lV0 = Label(g[nextrow(), 1], ""; halign=:left, fontsize=12)
     srate = Slider(g[nextrow(), 1]; range=1:length(GROWTH_VALUES), startvalue=4)
     lrate = Label(g[nextrow(), 1], ""; halign=:left, fontsize=12)
-    v.vui = _VolumeUI(tosc, sV0, lV0, srate, lrate, 1.0, false)
+    v.vui = ui = _VolumeUI(tosc, sV0, lV0, srate, lrate, 1.0, NaN, GROWTH_VALUES[4], false)
     _sync_volume_ui!(v)
-    onany(tosc.active, sV0.value, srate.value) do _, _, _
+    on(_ -> _send_volume!(v), tosc.active)
+    on(sV0.value) do i
+        ui.updating || (ui.V0val = VOL_FACTORS[i] * ui.vref)
+        _send_volume!(v)
+    end
+    on(srate.value) do i
+        ui.updating || (ui.gval = GROWTH_VALUES[i])
         _send_volume!(v)
     end
     return
@@ -1090,11 +1106,11 @@ end
 function _volume_labels!(v::HydraViewer)
     ui = v.vui
     ui === nothing && return
-    f = VOL_FACTORS[ui.V0.value[]]
+    f = ui.V0val / ui.vref
     osc = ui.osc.active[]
     ui.V0label.text[] = @sprintf("%s V0 = %.4g  (%.2f × start volume)", osc ? "rest" : "constant",
-                                 f * ui.vref, f)
-    g = GROWTH_VALUES[ui.rate.value[]]
+                                 ui.V0val, f)
+    g = ui.gval
     cyc = 0.5 / g
     ui.ratelabel.text[] = osc ?
         @sprintf("growth %g /t, +0.5 then reset: cycle %.3g t", g, cyc) :
@@ -1109,6 +1125,8 @@ function _sync_volume_ui!(v::HydraViewer)
     r = v.runner
     ui.vref = HydraFast.reference_target_volume(r.state.mesh, r.state.opts) / 1.5
     sch = r.schedule
+    ui.V0val = sch.V0rest
+    sch.V0grad > 0 && (ui.gval = sch.V0grad)
     ui.updating = true
     try
         ui.osc.active[] = sch.V0grad > 0
@@ -1124,9 +1142,13 @@ end
 function _send_volume!(v::HydraViewer)
     ui = v.vui
     (ui === nothing || ui.updating) && return
-    V0 = VOL_FACTORS[ui.V0.value[]] * ui.vref
-    g = ui.osc.active[] ? GROWTH_VALUES[ui.rate.value[]] : 0.0
-    send_command!(v.runner, :volume, VolumeSchedule(V0; V0grad=g))
+    if restart_pending(v)                # the widgets follow the new run once it starts
+        _message!(v, "a new run is being prepared: set the volume once it runs")
+        return
+    end
+    g = ui.osc.active[] ? ui.gval : 0.0
+    send_command!(v.runner, :volume, VolumeSchedule(ui.V0val; V0grad=g)) ||
+        _message!(v, "the simulation has stopped: use Reset or Start new run")
     _volume_labels!(v)
     return
 end
@@ -1153,14 +1175,16 @@ end
 """
     reset_run!(v::HydraViewer; paused=false) -> v
 
-Start the current run again from its first snapshot (positions, ψ, t), with the current model
-constants, options, Δt and target-volume settings (what "Reset" does; see [`restart!`](@ref)).
+Start the current run again from its first snapshot (positions, ψ, t), with the current
+options, Δt and target-volume settings and the model constants of the setup panel (those of the
+run without a panel); what "Reset" does, see [`restart!`](@ref).
 """
 function reset_run!(v::HydraViewer; paused::Bool=false)
     s0 = v.snap0
     s0 === nothing && error("no initial snapshot")
     r = v.runner
-    mesh, opts, params, sched, Δt = r.state.mesh, r.state.opts, r.params, r.schedule, r.Δt
+    mesh, opts, sched, Δt = r.state.mesh, r.state.opts, r.schedule, r.Δt
+    params = v.sui === nothing ? r.params : _consts_from_ui(v)
     info = v.info[]
     builder = () -> (state=SimState(mesh, s0.x, s0.ψ; params=params, opts=opts, V0=sched.V0rest,
                                     t=s0.t),
@@ -1221,10 +1245,8 @@ function _poll_restart!(v::HydraViewer)
         r = rs.runner
         snap = latest_snapshot(r)
         if snap === nothing
-            if live_error(r) !== nothing
+            if live_error(r) !== nothing          # keep the old run (its mesh is shown)
                 v.restart = nothing
-                v.runner = r
-                v.owns_runner = true
                 _message!(v, "new run failed: " *
                              first(split(sprint(showerror, live_error(r).ex), '\n')))
             end

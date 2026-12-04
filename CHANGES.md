@@ -133,15 +133,20 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
 - Additions without a reference counterpart (no effect on runs that do not use them):
   - Setup panel in the live viewer and `SimSetup`/`build_state`: start a new run on another
     mesh (icosphere, `.off`, Hydra_General IC, saved run) with another initial ψ, Δt, V0 growth,
-    integrator and model options; "Reset" restarts the current run from its first snapshot.
+    integrator and model options; "Reset" restarts the current run from its first snapshot
+    with the model constants of the panel. A saved run given with ψ `file` continues exactly as
+    the uninterrupted run would (state after the last step, including the target volume of the
+    next step); any other start on its mesh uses the start volume as the rest volume.
   - Initial ψ from formulas (`initial_psi(formula, X, tris)`, `psi_formula`; whitelisted
     syntax, compiled in a sandbox module), from Julia functions, from a preset file
     (`read_psi_presets`/`save_psi_preset`) and from the builder `psi_ic_formula` (level plus
     noise, Gaussian bump, cap, Legendre or azimuthal mode). The face value is the mean of the
     nodal values, as for the built-in conditions; the built-ins expressed as formulas give
-    identical values (tested).
+    identical values (tested). Numbers in formulas are floating point (integer exponents stay
+    exact powers).
   - Live runner commands `:volume` (new target-volume schedule: constant V0 or sawtooth, applied
-    from the next step, V0 set to the rest value at once) and `:params` (new model constants from
+    from the next step, V0 set to the rest value at once, except that a new growth rate for a
+    running sawtooth keeps the current V0) and `:params` (new model constants from
     the next step; the kept factorisation is discarded). A run changed this way is no longer a
     run of one parameter set; `live_run` reports the values in use when it is called.
   - The live runner takes adaptive TR-BDF2 steps when `opts.adaptive` is set (before, it took

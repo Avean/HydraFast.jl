@@ -125,7 +125,7 @@ Everything can be changed in the window:
   `$HYDRA_REPO/data` and `out/`, or a typed path), initial ψ (built-in, saved formula, ψ stored
   in the file, or any formula), Δt, V0 growth, integrator, adaptive Δt, Newton variant, volume
   and source model. "Start new run" builds the state in the background and switches over;
-  "Reset" restarts the current run from its first snapshot.
+  "Reset" restarts the current run from its first snapshot (with the constants in the panel).
 - **Initial ψ: level + perturbation**: constant level plus noise, a Gaussian bump or a cap at
   (θ0, φ0), or a Legendre / azimuthal mode, with amplitude; "→ formula" writes the formula, which
   "Save formula" can store under a name (`examples/initial_conditions.txt`).
@@ -137,8 +137,8 @@ Everything can be changed in the window:
 - 3D axes with ticks (`A`) and the size of the shape in the overlay.
 
 Formulas give ψ at a node (the face value is the mean over its nodes) in the variables θ (polar
-angle from the north pole), φ (azimuth), x, y, z, r, with `+ − * / ^`, comparisons (true = 1),
-`a ? b : c`, `&&`, `||` and `sin`, `exp`, `min`, `clamp`, `rand`, … — e.g. `θ < π/3`,
+angle from the north pole), φ (azimuth), x, y, z, r, with `+ − * / ^ %`, `√`, comparisons
+(true = 1), `a ? b : c`, `&&`, `||` and `sin`, `exp`, `min`, `clamp`, `rand()`, … — e.g. `θ < π/3`,
 `0.5 + 0.1*sin(4φ)`, `abs(z) < 0.3`. In scripts: `initial_psi("θ < π/3", X, tris)`,
 `psi_ic_formula(level=0.5, amplitude=0.1, kind=:bump, theta0=30, width=20)`,
 `viewer(SimSetup(mesh="icosphere 4", psi="cosine", opts=Options(threads=0, newton=:chord)))`.
