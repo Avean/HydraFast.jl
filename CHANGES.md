@@ -169,3 +169,45 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
     radius) in the overlay.
   - "spherical" toggle in the run panel: switches `shape = :sphere` on or off while the
     simulation runs (`:shape` command); new runs and Reset use the toggle's setting.
+
+## Model choice: collaborator's version and the paper model (additions; defaults unchanged)
+
+`Options()` and `Params()` still give the reference model; everything below is switched on by
+an option or a preset.
+
+- `Options(v0_first = true)` (explicit Euler only): the target volume is advanced before the
+  shape solve, as in the collaborator's version of `Hydra_General` (`hydra_3d_main.jl`,
+  `RunSimulation`). Default `false` = reference order (solve with V0ⁿ, then advance).
+- `MODEL_PRESETS` (`src/models.jl`): `"repo"` (reference, the defaults), `"collaborator"`
+  (η = 1000, κ1 = 150, σ0 = 50, source σ0·W/A0 = `source = :density`, `v0_first = true`,
+  volume formula Σ|det|/6, start volume V(reference), pumping 1 per unit time; its mesh
+  refinement — a face with area > 0.2 is split at its centroid — is not reproduced), `"paper"`.
+  `model_equations`/`model_constants` give the simulated equations as LaTeX (GUI) and
+  `docs/equations.pdf` documents all three models. `SimSetup(V0factor = …)` sets the start
+  volume as a multiple of the reference volume (default 1.5 = reference).
+- `Options(model = :paper)`: the model of the manuscript's Supplementary Text (`src/paper.jl`):
+  nodal φ (P1) with diffusion, membrane energy Σ A0_k·E̅_k/2·tr ε_k² (no (tr ε)² term),
+  E(φ) = E0·e^{−βφ}, source κ·tr ε², implicit Euler for φ with the consistent mass matrix,
+  osmotic swelling with rupture; the paper's splitting scheme per step (osmosis explicit →
+  shape solve → φ implicit → rupture test). New constants in `Params` (`E0`, `Emin`, `kp` = κ,
+  `D`, `w0`, `Π`, `u`, `γ`, `ST`, `Vreset`) and options `volume_model` (`:auto`, `:schedule`,
+  `:osmotic`), `mass` (`:consistent`, `:lumped`). Interpretations where the text is not explicit:
+  - the volume in the penalty [14] is the exact volume of xⁿ⁺¹ (the paper linearises it with
+    the area vectors of step n; O(Δt) difference),
+  - the Laplacian acts on the reference surface (Δ_{S0} in [7]; [17] is printed with x),
+  - ‖ε‖ in the rupture criterion is the largest absolute principal strain,
+  - the load b of the φ step uses the strain of xⁿ⁺¹ (step 3 follows step 2),
+  - η = 1/ε = 100 (not given in the paper), κ = 2 and S_T = 0.12 are placeholders (κ is not in
+    Table 1; Table 1's S_T = 1.9 Pa gives 0.0043, below the stress of the initial stretch, so
+    the sphere would rupture in every step),
+  - after a rupture V = S = V_reset (osmotic balance; default: the initial volume),
+  - the paper's mesh refinement (edge splitting) is not implemented.
+- `Options(model = :paper, adaptive = true)`: the same splitting scheme with Δt from a local
+  error estimate (h²/(h + h_prev)·‖φ̇ⁿ⁺¹ − φ̇ⁿ‖∞ and the same for V, tolerances `rtol`/`atol`);
+  a step whose shape solve fails is repeated with Δt/2. Fixed Δt (the default) is the paper's
+  scheme exactly.
+- Element backends carry a material (`AnalyticElements(MembraneMaterial())`,
+  `ADElements(LegacyMaterial())`); the legacy material is bit-identical to before (tested).
+- Snapshots have the pressure `p` and the osmolyte content `S` (NaN where not defined); run files
+  store both, older files load with NaN (format version unchanged).
+- Live `:params`: `ST = Inf` (no ruptures) and `Vreset = NaN` (initial volume) are accepted.

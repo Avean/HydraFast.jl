@@ -50,7 +50,9 @@ function run_simulation end
 
 function Snapshot(st::SimState, stats::StepStats=StepStats())
     V = total_volume(st.solver.asm, st.mesh, st.x)
-    return Snapshot(st.t, st.step, copy(st.x), copy(st.ψ), st.V0_solved, V, stats)
+    p = st.opts.volume === :penalty ? st.params.η * (st.V0_solved - V) : st.p
+    S = st.paper === nothing ? NaN : st.paper.S
+    return Snapshot(st.t, st.step, copy(st.x), copy(st.ψ), st.V0_solved, V, stats, p, S)
 end
 
 # Log a warning the first time in a run that the clamp acts on a higher-order integrator.
@@ -109,10 +111,10 @@ function simulate(st::SimState, tend::AbstractFloat; schedule::VolumeSchedule=Vo
                   Δt0::Real=0.01, saveat=nothing, callback=nothing, reequilibrate::Bool=true,
                   stage_V0::Symbol=:start)
     opts = st.opts
-    (opts.integrator === :trbdf2 && opts.adaptive) ||
+    ((opts.integrator === :trbdf2 || opts.model === :paper) && opts.adaptive) ||
         throw(ArgumentError("simulate(state, tend::AbstractFloat; …) is the adaptive run and needs " *
-                            "Options(integrator=:trbdf2, adaptive=true); use simulate(state, T::Integer, Δt) " *
-                            "for fixed steps"))
+                            "Options(integrator=:trbdf2, adaptive=true) or Options(model=:paper, " *
+                            "adaptive=true); use simulate(state, T::Integer, Δt) for fixed steps"))
     t0 = time_ns()
     tend = Float64(tend)
     ws = IntegratorWork(st)

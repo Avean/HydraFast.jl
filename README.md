@@ -93,6 +93,32 @@ st   = SimState(Mesh(X, tris), X, ψ0; opts=opts)
 run  = simulate(st, 2.0; saveat=0.1)           # adaptive Δt up to t = 2
 ```
 
+### Models
+
+Three models are available (`MODEL_PRESETS`, the "model" menu of the GUI); the equations of
+each are in [`docs/equations.pdf`](docs/equations.pdf) and `model_equations(opts, params)`.
+
+| preset | model | switch |
+|---|---|---|
+| `"repo"` | `Hydra_General` of the reference repository (default) | `Options()` |
+| `"collaborator"` | collaborator's version: source σ0·W/A0, η = 1000, κ1 = 150, σ0 = 50, V0 advanced before the solve | `Options(source=:density, v0_first=true)` + its `Params` |
+| `"paper"` | Supplementary Text of the manuscript: nodal φ with diffusion, E(φ)/2·tr ε², osmotic swelling with rupture | `Options(model=:paper)` |
+
+```julia
+mp   = MODEL_PRESETS["paper"]
+X, tris = icosphere(4)
+mesh = Mesh(X, tris)
+φ0   = paper_uniform_phi(mp.params, 1.1) .+ 0.01 .* initial_phi("monopole", X)  # stretched by 1.1
+st   = SimState(mesh, 1.1 .* X, φ0; params=mp.params, opts=mp.opts,
+                V0=mp.V0factor * total_volume(SignedVolume(), mesh, mesh.X0))
+run  = simulate(st, 500, 0.02)                 # the paper's splitting scheme, Δt = 0.02
+```
+
+The paper model keeps the paper's time-stepping scheme; each step is solved with the same
+Newton/CHOLMOD solver as the legacy model, and the φ step is one solve with a factorisation
+computed once. `Options(model=:paper, adaptive=true)` chooses Δt from an error estimate.
+Its constants κ = 2 and S_T = 0.12 are placeholders (see `NOTES.md`).
+
 ### Performance
 
 For meshes beyond a few thousand nodes use chord Newton and threaded assembly, and keep BLAS

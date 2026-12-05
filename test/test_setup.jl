@@ -172,7 +172,11 @@ end
     @test parse_params("σ0=7", p).η == 50.0                    # base values kept
     @test parse_params("") == Params()
     @test parse_params("η = 50 , β= 3") == parse_params("η=50 β=3")
-    @test_throws ArgumentError parse_params("γ=1")
+    @test_throws ArgumentError parse_params("ζ=1")
+    q = parse_params("κ=3, D=1e-3, Π=10, γ=0.5, ST=Inf")      # paper-model constants
+    @test (q.kp, q.D, q.Π, q.γ, q.ST) == (3.0, 1e-3, 10.0, 0.5, Inf)
+    @test isnan(parse_params("").Vreset)
+    @test_throws ArgumentError parse_params("D=Inf")
     @test_throws ArgumentError parse_params("η=abc")
     @test_throws ArgumentError parse_params("η")
 end

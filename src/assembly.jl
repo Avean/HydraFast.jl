@@ -377,22 +377,24 @@ end
 
 Per-face stretching energies `W_k(x)` (without κ).
 """
-function face_energies!(W::AbstractVector, mesh::Mesh, x::AbstractVector)
+function face_energies!(W::AbstractVector, mesh::Mesh, x::AbstractVector,
+                        mat::Material=LegacyMaterial())
     _check_x(mesh, x)
     length(W) == ntris(mesh) || _throw_size("W", length(W), ntris(mesh))
     tris = mesh.tris
     g0inv = mesh.g0inv
     A0 = mesh.A0
     @inbounds for k in eachindex(tris)
-        W[k] = element_energy(gather(x, tris[k]), g0inv[k], A0[k])
+        W[k] = element_energy(mat, gather(x, tris[k]), g0inv[k], A0[k])
     end
     return W
 end
 
 """
-    stretch_energy(fm::FaceModel, mesh, x) -> Σ_k G_k(W_k(x))
+    stretch_energy(fm::FaceModel, mesh, x, mat=LegacyMaterial()) -> Σ_k G_k(W_k(x))
 """
-function stretch_energy(fm::FaceModel, mesh::Mesh, x::AbstractVector{T}) where {T<:Real}
+function stretch_energy(fm::FaceModel, mesh::Mesh, x::AbstractVector{T},
+                        mat::Material=LegacyMaterial()) where {T<:Real}
     _check_x(mesh, x)
     _check_fm(fm, mesh)
     tris = mesh.tris
@@ -400,7 +402,7 @@ function stretch_energy(fm::FaceModel, mesh::Mesh, x::AbstractVector{T}) where {
     A0 = mesh.A0
     E = zero(float(T))
     @inbounds for k in eachindex(tris)
-        W = element_energy(gather(x, tris[k]), g0inv[k], A0[k])
+        W = element_energy(mat, gather(x, tris[k]), g0inv[k], A0[k])
         E += face_G(fm, k, W)
     end
     return E
@@ -419,11 +421,12 @@ function energy_volume(asm::Assembler, mesh::Mesh, fm::FaceModel, x::AbstractVec
     if nparts(asm) == 1
         tris = mesh.tris
         vf = asm.vformula
+        mat = material(asm.backend)
         EG = 0.0
         V = 0.0
         @inbounds for k in eachindex(tris)
             y = gather(x, tris[k])
-            EG += face_G(fm, k, element_energy(y, mesh.g0inv[k], mesh.A0[k]))
+            EG += face_G(fm, k, element_energy(mat, y, mesh.g0inv[k], mesh.A0[k]))
             V += element_volume(vf, y)
         end
         return EG, V
@@ -433,9 +436,9 @@ function energy_volume(asm::Assembler, mesh::Mesh, fm::FaceModel, x::AbstractVec
     return _sum_partials(asm.part)
 end
 
-@inline _face_energy(::Nothing, mesh::Mesh, k::Int, y) = 0.0
-@inline _face_energy(fm::FaceModel, mesh::Mesh, k::Int, y) =
-    @inbounds face_G(fm, k, element_energy(y, mesh.g0inv[k], mesh.A0[k]))
+@inline _face_energy(::Nothing, mat::Material, mesh::Mesh, k::Int, y) = 0.0
+@inline _face_energy(fm::FaceModel, mat::Material, mesh::Mesh, k::Int, y) =
+    @inbounds face_G(fm, k, element_energy(mat, y, mesh.g0inv[k], mesh.A0[k]))
 
 # Partial sums Σ G_k, Σ V_k over the faces counted by task ci (fm === nothing: volume only).
 function _energy_volume_task!(asm::Assembler, mesh::Mesh, fm, x::AbstractVector{Float64}, ci::Int)
@@ -448,7 +451,7 @@ function _energy_volume_task!(asm::Assembler, mesh::Mesh, fm, x::AbstractVector{
         isodd(P.mask[q]) || continue           # counted by the owner of its first node
         k = Int(P.faces[q])
         y = gather(x, tris[k])
-        EG += _face_energy(fm, mesh, k, y)
+        EG += _face_energy(fm, material(asm.backend), mesh, k, y)
         V += element_volume(vf, y)
     end
     _store_partials!(P, ci, EG, V)

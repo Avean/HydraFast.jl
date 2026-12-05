@@ -90,6 +90,7 @@ for every integrator.
 """
 function step!(st::SimState, Δt::Real, sched::VolumeSchedule, ws::Union{Nothing,IntegratorWork}=nothing)
     Δt > 0 || throw(ArgumentError("Δt must be positive, got $Δt"))
+    st.opts.model === :paper && return step_paper!(st, Float64(Δt), sched)
     integ = st.opts.integrator
     integ === :euler && return step_euler!(st, Float64(Δt), sched)
     w = ws === nothing ? IntegratorWork(st) : ws
@@ -111,6 +112,8 @@ Legacy step of `Hydra_General.RunSimulation`:
    the undeformed reference, so `W = 0`),
 2. `x ← argmin E(x; ψ, V0)` (warm start),
 3. `V0 ← V0 > V0thresh ? V0rest : V0 + Δt·V0grad`.
+With `opts.v0_first` step 3 comes before step 2 (the collaborator's version of the reference
+updates the target volume first and solves with the new value).
 """
 function step_euler!(st::SimState, Δt::Float64, sched::VolumeSchedule)
     t0 = time_ns()
@@ -120,9 +123,10 @@ function step_euler!(st::SimState, Δt::Float64, sched::VolumeSchedule)
         st.ψ[k] += Δt * F[k]
     end
     active = st.opts.clamp ? clamp_psi!(st.ψ) : false
+    st.opts.v0_first && (st.V0 = next_V0(sched, st.V0, Δt))
     s = solve_equilibrium!(st, st.ψ, st.V0)
     st.V0_solved = st.V0
-    st.V0 = next_V0(sched, st.V0, Δt)
+    st.opts.v0_first || (st.V0 = next_V0(sched, st.V0, Δt))
     st.t += Δt
     st.step += 1
     return _stepstats(s, Δt, (time_ns() - t0) * 1e-9; clamp_active=active)
@@ -410,6 +414,7 @@ function adaptive_step!(st::SimState, Δt::Real, sched::VolumeSchedule; tstop::R
                         ws::IntegratorWork=IntegratorWork(st), reequilibrate::Bool=true,
                         stage_V0::Symbol=:start)
     opts = st.opts
+    opts.model === :paper && return adaptive_step_paper!(st, Δt, sched; tstop=tstop)
     opts.integrator === :trbdf2 ||
         throw(ArgumentError("adaptive_step! needs integrator = :trbdf2 (got :$(opts.integrator))"))
     stage_V0 in (:start, :stage) || throw(ArgumentError("stage_V0 must be :start or :stage"))

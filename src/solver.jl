@@ -299,8 +299,10 @@ end
 
 Full simulation state: mesh, parameters, options, positions `x` (interleaved), face values
 `ψ`, time `t`, step counter `step`, target volume `V0` for the next equilibrium solve,
-`V0_solved` (target volume of the solve that produced the current `x`), volume multiplier
-`p` (constraint mode), solver workspace and per-face buffers `W`, `κ`.
+`V0_solved` (target volume of the solve that produced the current `x`), pressure `p` (the
+volume multiplier with the constraint; with the paper model also `η(V0 − V)` with the
+penalty), solver workspace, per-face buffers `W`, `κ`, and the data of the paper model
+(`paper`, a [`PaperData`](@ref), or `nothing`). With `model = :paper`, `ψ` holds the nodal φ.
 """
 mutable struct SimState{S<:EquilibriumSolver}
     mesh::Mesh
@@ -316,25 +318,34 @@ mutable struct SimState{S<:EquilibriumSolver}
     solver::S
     W::Vector{Float64}
     κ::Vector{Float64}
+    paper::Union{Nothing,PaperData}
 end
 
 """
     SimState(mesh, X, ψ; params=Params(), opts=Options(), V0=1.5·V(reference), t=0.0)
 
 `X` is an `N×3` node matrix or an interleaved `3N` vector (initial positions); `ψ` the
-initial face values. `V0` defaults to the reference target volume `1.5·V(mesh.X0)`.
+initial face values (`model = :paper`: the initial nodal φ). `V0` defaults to the reference
+target volume `1.5·V(mesh.X0)`; with the osmotic volume model it is the initial osmotic volume
+(the solute content starts at `S = V0`, osmotic balance).
 """
 function SimState(mesh::Mesh, X::AbstractVecOrMat, ψ::AbstractVector;
                   params::Params=Params(), opts::Options=Options(),
                   V0::Union{Nothing,Real}=nothing, t::Real=0.0)
     x = X isa AbstractMatrix ? nodes_to_x(X) : Vector{Float64}(X)
     length(x) == ndofs(mesh) || throw(DimensionMismatch("positions do not match the mesh"))
-    length(ψ) == ntris(mesh) || throw(DimensionMismatch("ψ must have one value per triangle"))
+    if opts.model === :paper
+        length(ψ) == nnodes(mesh) ||
+            throw(DimensionMismatch("model = :paper: ψ must have one value per node (φ)"))
+    else
+        length(ψ) == ntris(mesh) || throw(DimensionMismatch("ψ must have one value per triangle"))
+    end
     V0val = V0 === nothing ? reference_target_volume(mesh, opts) : Float64(V0)
     solver = EquilibriumSolver(mesh, opts)
     M = ntris(mesh)
+    pd = opts.model === :paper ? PaperData(mesh, V0val, opts.mass) : nothing
     return SimState(mesh, params, opts, x, Vector{Float64}(ψ), Float64(t), 0, V0val, V0val,
-                    0.0, solver, zeros(M), zeros(M))
+                    0.0, solver, zeros(M), zeros(M), pd)
 end
 
 """
@@ -354,7 +365,7 @@ function total_energy(st::SimState, fm::FaceModel, V0::Real, x::AbstractVector=s
     if x isa AbstractVector{Float64}
         EG, V = energy_volume(st.solver.asm, st.mesh, fm, x)
     else                                    # generic element type (e.g. dual numbers)
-        EG = stretch_energy(fm, st.mesh, x)
+        EG = stretch_energy(fm, st.mesh, x, material(st.solver.asm.backend))
         V = total_volume(st.solver.asm.vformula, st.mesh, x)
     end
     return EG + st.params.η / 2 * (V0 - V)^2

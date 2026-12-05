@@ -173,6 +173,38 @@ function initial_psi(text::AbstractString, X::AbstractMatrix, tris)
     return _check_finite(ψ, "ψ formula `$(p.text)`")
 end
 
+"""
+    initial_phi(formula::AbstractString, X) -> Vector{Float64}
+
+Nodal values of a formula (see [`psi_formula`](@ref)) or of a built-in name (`"monopole"`, …,
+see [`PSI_BUILTINS`](@ref)) at the nodes `X` (`N×3`): the initial φ of the paper model.
+"""
+function initial_phi(text::AbstractString, X::AbstractMatrix)
+    size(X, 2) == 3 || throw(ArgumentError("X must be N×3"))
+    b = _builtin_name(text)
+    ftext = b === nothing ? text : last(PSI_BUILTINS[findfirst(p -> p.first == b, PSI_BUILTINS)])
+    p = psi_formula(ftext)
+    φ = try
+        Base.invokelatest(_node_values_xyz, p.f, X)
+    catch e
+        e isa InterruptException && rethrow()
+        msg = first(split(sprint(showerror, e), '\n'))
+        throw(ArgumentError("ψ formula `$(p.text)` cannot be evaluated on this mesh: $msg"))
+    end
+    k = findfirst(!isfinite, φ)
+    k === nothing || throw(ArgumentError("ψ formula `$(p.text)` gives a non-finite value at node $k ($(φ[k]))"))
+    return φ
+end
+
+function _node_values_xyz(f::F, X::AbstractMatrix) where {F}
+    φ = Vector{Float64}(undef, size(X, 1))
+    for i in axes(X, 1)
+        θ, ϕ = node_angles(X, i)
+        φ[i] = Float64(f(θ, ϕ, X[i, 1], X[i, 2], X[i, 3]))
+    end
+    return φ
+end
+
 function initial_psi(f::Function, X::AbstractMatrix, tris)
     size(X, 2) == 3 || throw(ArgumentError("X must be N×3"))
     ψ = if applicable(f, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -343,6 +375,11 @@ Everything needed to start a simulation, as plain values (what the GUI's setup p
 - `dt` — time step (initial step with adaptive Δt).
 - `V0grad` — growth rate of the target volume (reference sawtooth: V0 grows by `V0grad·Δt` per
   step and is reset to its rest value once above rest + 0.5); 0 = constant V0.
+- `V0factor` — start (and rest) target volume as a multiple of the reference volume (1.5 in the
+  reference; with the paper's osmotic model the initial osmotic volume).
+
+With `opts.model = :paper` the ψ formula gives the nodal φ (evaluated at the nodes, see
+[`initial_phi`](@ref)); `psi = "file"` then needs a paper-model run file.
 
 Build the state with [`build_state`](@ref).
 """
@@ -353,6 +390,7 @@ Base.@kwdef struct SimSetup
     V0grad::Float64 = 0.0
     params::Params = Params()
     opts::Options = Options()
+    V0factor::Float64 = 1.5
 end
 
 function Base.show(io::IO, s::SimSetup)
@@ -370,6 +408,8 @@ struct _MeshSource
     start::Union{Nothing,Snapshot}         # run file: last snapshot
     sched::Union{Nothing,VolumeSchedule}   # run file: its target-volume schedule
     V0next::Float64                        # run file: target volume of the step after `start`
+    V0first::Float64                       # run file: V0 of the first snapshot (paper: reset volume)
+    model::Symbol                          # run file: model of the run (:legacy otherwise)
 end
 
 const _ICOSPHERE_SPEC = r"^\s*icosphere\s*\(?\s*(\d+)\s*\)?\s*$"i
@@ -384,7 +424,8 @@ function _mesh_source(spec::AbstractString)
         0 <= level <= 7 || throw(ArgumentError("icosphere level must be 0…7, got $level"))
         X, tris = icosphere(level)
         return _MeshSource("icosphere $level", Mesh(X, tris), Matrix{Float64}(X),
-                           [collect(Int, t) for t in tris], nothing, nothing, nothing, NaN)
+                           [collect(Int, t) for t in tris], nothing, nothing, nothing, NaN, NaN,
+                           :legacy)
     end
     isempty(s) && throw(ArgumentError("no mesh given"))
     isfile(s) || throw(ArgumentError("mesh `$s`: not `icosphere N` and no such file"))
@@ -392,7 +433,7 @@ function _mesh_source(spec::AbstractString)
     name = basename(s)
     if ext == ".off"
         X, tris = read_off(s)
-        return _MeshSource(name, Mesh(X, tris), X, tris, nothing, nothing, nothing, NaN)
+        return _MeshSource(name, Mesh(X, tris), X, tris, nothing, nothing, nothing, NaN, NaN, :legacy)
     elseif ext == ".jld2"
         if _is_run_file(s)
             run = load_run(s)
@@ -402,7 +443,8 @@ function _mesh_source(spec::AbstractString)
                     for (k, t) in enumerate(mesh.tris)]
             last = run.snapshots[end]
             return _MeshSource(name, mesh, x_to_nodes(mesh.X0), tris, copy(last.ψ), last,
-                               run.schedule, _V0_after(run, last))
+                               run.schedule, _V0_after(run, last), run.snapshots[1].V0,
+                               run.opts.model)
         end
         sp = try
             load_ic(s)
@@ -412,7 +454,7 @@ function _mesh_source(spec::AbstractString)
                                 "nor a HydraFast run file"))
         end
         mesh, X, ψ = mesh_from_spheroid(sp)
-        return _MeshSource(name, mesh, X, sp.Triangles, ψ, nothing, nothing, NaN)
+        return _MeshSource(name, mesh, X, sp.Triangles, ψ, nothing, nothing, NaN, NaN, :legacy)
     end
     throw(ArgumentError("mesh `$name`: unknown file type (expected .off or .jld2)"))
 end
@@ -424,6 +466,12 @@ end
 function _V0_after(run::Run, s::Snapshot)
     h = s.stats.dt
     h > 0 || return s.V0
+    if osmotic(run.opts)
+        # osmotic volume: unchanged after the step, or the reset volume after a rupture (then
+        # S was set to the same value)
+        Vr = isnan(run.params.Vreset) ? run.snapshots[1].V0 : run.params.Vreset
+        return s.S == Vr ? Vr : s.V0
+    end
     sch = run.schedule
     run.opts.adaptive || return next_V0(sch, s.V0, h)
     V = s.V0 + h * sch.V0grad
@@ -450,11 +498,19 @@ schedule keeps the run's rest and threshold volumes with `setup.V0grad`.
 function build_state(s::SimSetup)
     (isfinite(s.dt) && s.dt > 0) || throw(ArgumentError("Δt must be a positive number"))
     isfinite(s.V0grad) || throw(ArgumentError("V0 growth must be a finite number"))
+    (isfinite(s.V0factor) && s.V0factor > 0) ||
+        throw(ArgumentError("start volume factor must be a positive number"))
     src = _mesh_source(s.mesh)
     psi = strip(s.psi)
     sched = nothing
+    paper = s.opts.model === :paper
+    V0start = s.V0factor * total_volume(volume_formula(s.opts), src.mesh, src.mesh.X0)
     if lowercase(psi) == "file"
         src.ψ === nothing && throw(ArgumentError("ψ = file: $(src.label) stores no ψ"))
+        paper && (src.start === nothing || src.model !== :paper) &&
+            throw(ArgumentError("ψ = file with the paper model needs a run file of the paper model"))
+        !paper && src.model === :paper &&
+            throw(ArgumentError("ψ = file: $(src.label) is a run of the paper model (nodal φ)"))
         if src.start !== nothing
             # continue the saved run: the state as it was after its last step
             snap = src.start
@@ -462,6 +518,11 @@ function build_state(s::SimSetup)
                           t=snap.t)
             st.V0_solved = snap.V0
             st.step = snap.step
+            if paper
+                isnan(snap.S) || (st.paper.S = snap.S)
+                isnan(snap.p) || (st.p = snap.p)
+                st.paper.Vreset0 = src.V0first
+            end
             sch = src.sched
             sched = VolumeSchedule(sch.V0rest; V0grad=s.V0grad, V0thresh=sch.V0thresh)
             what = "continued from t = $(snap.t)"
@@ -471,9 +532,13 @@ function build_state(s::SimSetup)
         end
     else
         b = _builtin_name(psi)
-        ψ = b === nothing ? initial_psi(psi, src.X, src.tris) : initial_psi(Symbol(b), src.X, src.tris)
-        st = SimState(src.mesh, src.X, ψ; params=s.params, opts=s.opts)
-        what = b === nothing ? "ψ = $psi" : "ψ $b"
+        ψ = if paper
+            initial_phi(psi, src.X)
+        else
+            b === nothing ? initial_psi(psi, src.X, src.tris) : initial_psi(Symbol(b), src.X, src.tris)
+        end
+        st = SimState(src.mesh, src.X, ψ; params=s.params, opts=s.opts, V0=V0start)
+        what = (b === nothing ? "ψ = $psi" : "ψ $b") * (paper ? " (nodal φ, paper model)" : "")
     end
     sched === nothing && (sched = VolumeSchedule(st.V0; V0grad=s.V0grad))
     info = "$(src.label): $(nnodes(src.mesh)) nodes, $(ntris(src.mesh)) faces, $what"
@@ -487,10 +552,27 @@ end
 const _PARAM_ALIASES = Dict("η" => :η, "eta" => :η, "κ0" => :κ0, "kappa0" => :κ0, "k0" => :κ0,
                             "κ1" => :κ1, "kappa1" => :κ1, "k1" => :κ1, "σ0" => :σ0,
                             "sigma0" => :σ0, "s0" => :σ0, "α" => :α, "alpha" => :α,
-                            "β" => :β, "beta" => :β)
+                            "β" => :β, "beta" => :β,
+                            # paper model
+                            "e0" => :E0, "emin" => :Emin, "kp" => :kp, "κ" => :kp,
+                            "kappa" => :kp, "d" => :D, "w0" => :w0, "π" => :Π, "pi" => :Π,
+                            "u" => :u, "γ" => :γ, "gamma" => :γ, "st" => :ST,
+                            "vreset" => :Vreset)
 
-"`Params` as `\"η=100 κ0=5 κ1=50 σ0=20 α=1 β=5\"`."
+"""
+    params_text(p::Params) -> "η=100 κ0=5 κ1=50 σ0=20 α=1 β=5"
+    params_text(p::Params, opts::Options)
+
+The constants of the model of `opts` as text ([`parse_params`](@ref) reads it back); the paper
+model shows `η α β E0 Emin κ D w0 Π u γ ST Vreset`.
+"""
 params_text(p::Params) = join(("$k=$(_fmt_num(getfield(p, k)))" for k in (:η, :κ0, :κ1, :σ0, :α, :β)), " ")
+function params_text(p::Params, o::Options)
+    o.model === :paper || return params_text(p)
+    names = (:η => "η", :α => "α", :β => "β", :E0 => "E0", :Emin => "Emin", :kp => "κ", :D => "D",
+             :w0 => "w0", :Π => "Π", :u => "u", :γ => "γ", :ST => "ST", :Vreset => "Vreset")
+    return join(("$n=$(_fmt_num(getfield(p, k)))" for (k, n) in names), " ")
+end
 
 _fmt_num(x::Float64) = isinteger(x) && abs(x) < 1e15 ? string(Int(x)) : string(x)
 
@@ -508,9 +590,10 @@ function parse_params(text::AbstractString, base::Params=Params())
         length(kv) == 2 || throw(ArgumentError("model constants: expected `name=value`, got `$tok`"))
         key = get(_PARAM_ALIASES, lowercase(strip(kv[1])), nothing)
         key === nothing && throw(ArgumentError("model constants: unknown name `$(kv[1])` " *
-                                               "(η, κ0, κ1, σ0, α, β)"))
+                                               "(η, κ0, κ1, σ0, α, β; paper model: E0, Emin, κ, D, " *
+                                               "w0, Π, u, γ, ST, Vreset)"))
         v = tryparse(Float64, strip(kv[2]))
-        (v === nothing || !isfinite(v)) &&
+        (v === nothing || !_param_value_ok(key, v)) &&
             throw(ArgumentError("model constants: `$(kv[2])` is not a number"))
         vals[key] = v
     end

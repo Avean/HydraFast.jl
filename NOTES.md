@@ -461,6 +461,47 @@ as above, T = 60 (`stretch_scan.jl`, `two_heads.jl`, `gallery.jl`; figures
     heads would need a length scale, e.g. ψ diffusion D (spot size ∝ √(D/α)) — a model
     change, not done.
 
+## Collaborator's code and the paper model (core done)
+
+Collaborator's `Hydra_General` (zip `Hydra_General-master`, read only, nothing run): the same model
+as the repository — ψ per face, W = A0·(tr G² + (tr G)²), κ(ψ) = κ1·e^{−βψ} + κ0, explicit Euler
+with ψ clamped to [0, 1], BFGS (Optim, ForwardDiff) for the shape, volume penalty, V0 sawtooth.
+Differences: η = 1000, κ1 = 150, σ0 = 50; source σ0·W/A0 (energy density); V0 advanced before
+the shape solve; V0rest = V(start sphere), V0grad = 1; after every step faces with (current)
+area > 0.2 are split at the centroid (`RefineSphere`, `ReducedSpheroid` keeps the 2D reference
+triangles). New tools for initial states, not for the equations: start mesh
+`SphereMesh_Even196.off`, a dimpled start shape (`MakeDimple`), reference triangles scaled by a
+function of position (`DeformInitial`, a pre-strained reference) and a relaxation to a steady
+shape (`FindDeformedSteadyState`). It is not closer to the Supplementary Text: no diffusion, no nodal φ, no osmosis or
+rupture, the (tr G)² term and κ0 are still there. Only the density source and the existence of a
+refinement step point that way (the paper refines by edge splitting). Reproduced as preset
+`"collaborator"` (`source = :density`, new `v0_first = true`), without the refinement.
+
+Paper model `Options(model = :paper)` (`src/paper.jl`, `test/test_paper.jl`, equations in
+`docs/equations.pdf`): implemented with the paper's splitting scheme; the shape solve is the
+same Newton/CHOLMOD solver as the legacy model, the φ step one factorised sparse solve
+(factorisation cached for fixed Δt, α, D). Tests: membrane element analytic = AD, P1 matrices
+(area, kernel, Laplace eigenvalue 2 on the sphere within 2 %), exact steady φ for a uniformly
+stretched sphere, mass decay 1/(1 + αΔt)ⁿ, osmotic bookkeeping and rupture reset, adaptive vs
+small fixed Δt, run files and setups.
+
+Behaviour with the placeholder constants (icosphere(3), λ = 1.1 start, osmotic, scans in the
+scratchpad, not committed):
+- κ = 10: too fast, the shape solve fails within ~1 time unit.
+- κ = 1–4, Emin = 0: a head starts around t ≈ 6–9, then the soft spot balloons (radius up to
+  14–18) until Newton fails; φ goes slightly negative near the peak with the consistent mass
+  (with `mass = :lumped` the φ matrix is an M-matrix on Delaunay meshes such as icospheres, so
+  φ stays non-negative; not yet tried in these runs).
+- Emin = 0.1: stable, no pattern (uniform swelling); Emin = 0.02: a head forms, φ grows unbounded.
+- S_T = 0.1: periodic ruptures, no pattern; S_T = 0.12: one rupture, then the runaway as above.
+  In the balloon E(φ) → 0, so E·‖ε‖ stays small and the stress criterion never fires there.
+- Defaults chosen: κ = 2, S_T = 0.12, Emin = 0 (the paper's E(φ)). The runaway comes from
+  E(φ) = E0·e^{−βφ} → 0 where φ grows: the membrane there loses its stiffness; a floor (Emin =
+  0.1) removes it.
+
+Open points (see "Open questions"): κ and S_T values, the norm in the rupture criterion, a
+stiffness floor, mesh refinement; GUI model choice and equation panel (in progress).
+
 ## Needs manual check on the user's PC
 
 - GUI viewer (`julia --project=examples -t 7,1 examples/live_viewer.jl 5`): look and layout of the
@@ -480,6 +521,14 @@ as above, T = 60 (`stretch_scan.jl`, `two_heads.jl`, `gallery.jl`; figures
   around t ≈ 25–30 (headless through the same setup path: t ≈ 27).
 
 ## Open questions for the user
+
+- Paper model constants: κ (source strength) is not in Table 1 and S_T = 1.9 Pa from Table 1 is
+  below the stress of the initial stretch (nondimensional 0.0043): which values were used for the
+  manuscript's figures? Placeholders κ = 2, S_T = 0.12. Which norm is ‖ε‖ in the rupture
+  criterion (now the largest absolute principal strain)? Should E(φ) have a floor (`Emin`)?
+  Without one the soft spot balloons until the solver fails.
+- Mesh refinement of the paper (edge splitting) and of the collaborator's code (centroid
+  splitting): implement, and which one?
 
 - Default equilibrium solver: keep `newton = :full` (current default, the path verified in M1)
   or switch to `newton = :chord`? Chord Newton meets the 10 242-node target (42–46 vs

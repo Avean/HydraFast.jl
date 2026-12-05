@@ -158,8 +158,8 @@ function send_command!(r::LiveRunner, cmd::Symbol, arg=nothing)
             throw(ArgumentError(":step needs nothing or an integer ≥ 1"))
     elseif cmd === :params
         arg isa Params || throw(ArgumentError(":params needs a Params"))
-        all(k -> isfinite(getfield(arg, k)), fieldnames(Params)) ||
-            throw(ArgumentError(":params: all constants must be finite"))
+        _params_ok(arg) ||
+            throw(ArgumentError(":params: all constants must be finite (ST may be Inf, Vreset NaN)"))
     elseif cmd === :shape
         arg in (:free, :sphere) || throw(ArgumentError(":shape needs :free or :sphere"))
     elseif cmd === :volume

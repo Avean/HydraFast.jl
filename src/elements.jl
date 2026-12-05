@@ -2,12 +2,38 @@
 #
 # Element input is the 9-vector y = [x1; x2; x3] of the triangle's (oriented) node positions.
 
+"""
+Strain-energy law of a triangle, as a function of the Green strain `G = (g·g0⁻¹ − I)/2`
+(energy per reference area, before the face coefficient κ_k).
+"""
+abstract type Material end
+"""
+`tr(G²) + (tr G)²` — `Hydra_General` (St. Venant–Kirchhoff with λ = 2μ, 2D Poisson ratio ½).
+"""
+struct LegacyMaterial <: Material end
+"""
+`tr(G²)` — the paper's St. Venant–Kirchhoff membrane with λ = 0 (Poisson ratio 0); its energy
+density `E(φ)/2·tr ε²` is `tr(G²)` times the face coefficient `E/2` (`Options(model = :paper)`).
+"""
+struct MembraneMaterial <: Material end
+
 """Backend for element derivatives."""
 abstract type ElementBackend end
 """Element derivatives with ForwardDiff on `SVector{9}` (reference implementation)."""
-struct ADElements <: ElementBackend end
+struct ADElements{M<:Material} <: ElementBackend
+    mat::M
+end
+ADElements() = ADElements(LegacyMaterial())
 """Hand-derived element derivatives (M5); ForwardDiff stays the test oracle."""
-struct AnalyticElements <: ElementBackend end
+struct AnalyticElements{M<:Material} <: ElementBackend
+    mat::M
+end
+AnalyticElements() = AnalyticElements(LegacyMaterial())
+
+"""
+    material(backend) -> Material
+"""
+material(b::ElementBackend) = b.mat
 
 """Formula for the enclosed volume."""
 abstract type VolumeFormula end
@@ -19,7 +45,17 @@ struct AbsVolume <: VolumeFormula end
 """
     element_backend(o::Options) -> ElementBackend
 """
-element_backend(o::Options) = o.elements === :analytic ? AnalyticElements() : ADElements()
+function element_backend(o::Options)
+    mat = model_material(o)
+    return o.elements === :analytic ? AnalyticElements(mat) : ADElements(mat)
+end
+
+"""
+    model_material(o::Options) -> Material
+
+`MembraneMaterial()` for `model = :paper`, otherwise `LegacyMaterial()`.
+"""
+model_material(o::Options) = o.model === :paper ? MembraneMaterial() : LegacyMaterial()
 
 """
     volume_formula(o::Options) -> VolumeFormula
@@ -68,6 +104,13 @@ Stretching energy as a function of the edge vectors `e = [e1; e2]` (see [`elemen
     G11, G12, G21, G22 = _green_strain(e, g0inv)
     return _strain_energy(G11, G12, G21, G22, A0)
 end
+@inline edge_energy(::LegacyMaterial, e::SVector{6}, g0inv::SMatrix{2,2}, A0::Real) =
+    edge_energy(e, g0inv, A0)
+@inline function edge_energy(mat::MembraneMaterial, e::SVector{6,T}, g0inv::SMatrix{2,2},
+                             A0::Real) where {T<:Real}
+    G11, G12, G21, G22 = _green_strain(e, g0inv)
+    return _strain_energy(mat, G11, G12, G21, G22, A0)
+end
 
 # Strain G = (g·g0⁻¹ − I)/2 of the edge vectors e = [e1; e2], g = [e_i·e_j]; returns
 # (G11, G12, G21, G22). Shared by `edge_energy` and the analytic backend, so that both evaluate
@@ -106,18 +149,27 @@ end
     # tr(G²) + (tr G)² = G11² + G22² + 2·G12·G21 + (G11 + G22)²
     return A0 * fma(G11, G11, fma(G22, G22, fma(2 * G12, G21, trG * trG)))
 end
+@inline _strain_energy(::LegacyMaterial, G11, G12, G21, G22, A0::Real) =
+    _strain_energy(G11, G12, G21, G22, A0)
+# W = A0·tr(G²) (membrane, Poisson ratio 0)
+@inline _strain_energy(::MembraneMaterial, G11, G12, G21, G22, A0::Real) =
+    A0 * fma(G11, G11, fma(G22, G22, (2 * G12) * G21))
 
 """
     element_energy(y::SVector{9}, g0inv, A0) -> W
+    element_energy(mat::Material, y, g0inv, A0) -> W
 
-Stretching energy of one triangle, `W = A0·(tr G² + (tr G)²)` with
-`G = (g·g0⁻¹ − I)/2`, `g = [e_i·e_j]`, `e1 = x2 − x1`, `e2 = x3 − x1`.
-Identical to `Hydra_General.StretchEnergy` (which builds the same invariants via a 2D projection).
-Generic in the element type of `y` (works with ForwardDiff duals).
+Stretching energy of one triangle, `W = A0·(tr G² + (tr G)²)` (`LegacyMaterial`, default) or
+`W = A0·tr G²` (`MembraneMaterial`) with `G = (g·g0⁻¹ − I)/2`, `g = [e_i·e_j]`,
+`e1 = x2 − x1`, `e2 = x3 − x1`. The legacy form is identical to `Hydra_General.StretchEnergy`
+(which builds the same invariants via a 2D projection). Generic in the element type of `y`
+(works with ForwardDiff duals).
 """
 @inline function element_energy(y::SVector{9,T}, g0inv::SMatrix{2,2}, A0::Real) where {T<:Real}
     return edge_energy(edge_vectors(y), g0inv, A0)
 end
+@inline element_energy(mat::Material, y::SVector{9}, g0inv::SMatrix{2,2}, A0::Real) =
+    edge_energy(mat, edge_vectors(y), g0inv, A0)
 
 # det(x1, x2, x3) = x1·(x2 × x3) of the element vector y = [x1; x2; x3]
 # Written out with `*` and `+` only (no `muladd`/`dot`, so the value is bit-identical on every
@@ -230,16 +282,18 @@ end
     end)
 end
 
-@inline function element_grad(::ADElements, y::SVector{9,Float64}, g0inv::SMatrix{2,2}, A0::Real)
-    W, ge = _value_gradient(e -> edge_energy(e, g0inv, A0), edge_vectors(y))
+@inline function element_grad(b::ADElements, y::SVector{9,Float64}, g0inv::SMatrix{2,2}, A0::Real)
+    mat = b.mat
+    W, ge = _value_gradient(e -> edge_energy(mat, e, g0inv, A0), edge_vectors(y))
     return W, _pullback_gradient(ge)
 end
 
 # Not inlined: the nested-dual code is large; compiling it once (instead of into every
 # specialisation of the assembly kernel) keeps compile times down. The call overhead is
 # negligible next to the work inside.
-@noinline function element_hess(::ADElements, y::SVector{9,Float64}, g0inv::SMatrix{2,2}, A0::Real)
-    W, ge, He = _value_gradient_hessian(e -> edge_energy(e, g0inv, A0), edge_vectors(y))
+@noinline function element_hess(b::ADElements, y::SVector{9,Float64}, g0inv::SMatrix{2,2}, A0::Real)
+    mat = b.mat
+    W, ge, He = _value_gradient_hessian(e -> edge_energy(mat, e, g0inv, A0), edge_vectors(y))
     return W, _pullback_gradient(ge), _pullback_hessian(He)
 end
 
@@ -311,6 +365,44 @@ end
     W3 = A0 * (P2 * h22 + G12 * h21)
     return W, W1, W2, W3
 end
+@inline _metric_derivatives(::LegacyMaterial, e::SVector{6,Float64}, g0inv::SMatrix{2,2}, A0::Real) =
+    _metric_derivatives(e, g0inv, A0)
+# Membrane (W = A0·tr G²): the same expressions without the (tr G)² terms.
+@inline function _metric_derivatives(mat::MembraneMaterial, e::SVector{6,Float64},
+                                     g0inv::SMatrix{2,2}, A0::Real)
+    G11, G12, G21, G22 = _green_strain(e, g0inv)
+    W = _strain_energy(mat, G11, G12, G21, G22, A0)
+    @inbounds h11, h21, h12, h22 = g0inv[1, 1], g0inv[2, 1], g0inv[1, 2], g0inv[2, 2]
+    W1 = A0 * (G11 * h11 + G21 * h12)
+    W2 = A0 * ((G11 * h21 + G22 * h12) + (G12 * h11 + G21 * h22))
+    W3 = A0 * (G22 * h22 + G12 * h21)
+    return W, W1, W2, W3
+end
+
+# Coefficients (4K11, 2K12, 4K13, K22, 2K23, 4K33) of the outer products in the edge Hessian,
+# K = ∂²W/∂g² (constant per element). Legacy: see the derivation above. Membrane: K is the
+# tr(G²) part of the legacy K, i.e. the legacy K minus the (tr G)² part A0/2·t tᵀ with
+# t = (h11, h12 + h21, h22).
+@inline function _hess_coeffs(::LegacyMaterial, A0::Real, h11, h21, h12, h22)
+    s = h12 + h21
+    c11 = 4 * A0 * (h11 * h11)
+    c12 = 2 * A0 * (h11 * s)
+    c13 = 2 * A0 * (h11 * h22 + h12 * h21)
+    c22 = A0 * ((h12 * h12 + h21 * h21) + (h12 * h21 + h11 * h22))
+    c23 = 2 * A0 * (h22 * s)
+    c33 = 4 * A0 * (h22 * h22)
+    return c11, c12, c13, c22, c23, c33
+end
+@inline function _hess_coeffs(::MembraneMaterial, A0::Real, h11, h21, h12, h22)
+    s = h12 + h21
+    c11 = 2 * A0 * (h11 * h11)
+    c12 = A0 * (h11 * s)
+    c13 = 2 * A0 * (h12 * h21)
+    c22 = A0 * ((h12 * h12 + h21 * h21) / 2 + h11 * h22)
+    c23 = A0 * (h22 * s)
+    c33 = 2 * A0 * (h22 * h22)
+    return c11, c12, c13, c22, c23, c33
+end
 
 @inline _edge_a(e::SVector{6}) = @inbounds SVector(e[1], e[2], e[3])
 @inline _edge_b(e::SVector{6}) = @inbounds SVector(e[4], e[5], e[6])
@@ -324,10 +416,10 @@ end
     return :(@inbounds SMatrix{9,9,$T,81}(tuple($(entries...))))
 end
 
-@inline function element_grad(::AnalyticElements, y::SVector{9,Float64}, g0inv::SMatrix{2,2},
+@inline function element_grad(bk::AnalyticElements, y::SVector{9,Float64}, g0inv::SMatrix{2,2},
                               A0::Real)
     e = edge_vectors(y)
-    W, W1, W2, W3 = _metric_derivatives(e, g0inv, A0)
+    W, W1, W2, W3 = _metric_derivatives(bk.mat, e, g0inv, A0)
     a = _edge_a(e)
     b = _edge_b(e)
     ga = (2 * W1) * a + W2 * b
@@ -335,10 +427,10 @@ end
     return W, vcat(-(ga + gb), ga, gb)
 end
 
-@inline function element_hess(::AnalyticElements, y::SVector{9,Float64}, g0inv::SMatrix{2,2},
+@inline function element_hess(bk::AnalyticElements, y::SVector{9,Float64}, g0inv::SMatrix{2,2},
                               A0::Real)
     e = edge_vectors(y)
-    W, W1, W2, W3 = _metric_derivatives(e, g0inv, A0)
+    W, W1, W2, W3 = _metric_derivatives(bk.mat, e, g0inv, A0)
     a = _edge_a(e)
     b = _edge_b(e)
     ga = (2 * W1) * a + W2 * b
@@ -346,13 +438,7 @@ end
     gW = vcat(-(ga + gb), ga, gb)
     # coefficients of the outer products: 4K11, 2K12, 4K13, K22, 2K23, 4K33
     @inbounds h11, h21, h12, h22 = g0inv[1, 1], g0inv[2, 1], g0inv[1, 2], g0inv[2, 2]
-    s = h12 + h21
-    c11 = 4 * A0 * (h11 * h11)
-    c12 = 2 * A0 * (h11 * s)
-    c13 = 2 * A0 * (h11 * h22 + h12 * h21)
-    c22 = A0 * ((h12 * h12 + h21 * h21) + (h12 * h21 + h11 * h22))
-    c23 = 2 * A0 * (h22 * s)
-    c33 = 4 * A0 * (h22 * h22)
+    c11, c12, c13, c22, c23, c33 = _hess_coeffs(bk.mat, A0, h11, h21, h12, h22)
     aa = a * a'
     bb = b * b'
     ab = a * b'

@@ -35,6 +35,8 @@ function save_run(path::AbstractString, run::Run)
         f["V0"] = [s.V0 for s in snaps]
         f["V"] = [s.V for s in snaps]
         f["stats"] = [_todict(s.stats) for s in snaps]
+        f["p"] = [s.p for s in snaps]
+        f["S"] = [s.S for s in snaps]
     end
     return path
 end
@@ -54,7 +56,10 @@ function load_run(path::AbstractString)
         opts = _fromdict(Options, od)
         sched = _fromdict(VolumeSchedule, f["schedule"])
         t, step, xs, ψs, V0s, Vs, st = f["t"], f["step"], f["x"], f["psi"], f["V0"], f["V"], f["stats"]
-        snaps = [Snapshot(t[i], step[i], xs[i], ψs[i], V0s[i], Vs[i], _fromdict(StepStats, st[i]))
+        ps = haskey(f, "p") ? f["p"] : fill(NaN, length(t))       # format 1 files before p, S
+        Ss = haskey(f, "S") ? f["S"] : fill(NaN, length(t))
+        snaps = [Snapshot(t[i], step[i], xs[i], ψs[i], V0s[i], Vs[i], _fromdict(StepStats, st[i]),
+                          ps[i], Ss[i])
                  for i in eachindex(t)]
         return Run(mesh, params, opts, sched, snaps, f["runtime"])
     end
