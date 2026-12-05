@@ -192,6 +192,14 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
     by the model choice), with the stretch λ = (start V)^(1/3) next to it; the paper model's
     automatic start φ follows it. The run panel's V0 labels say "× V(ref)" (was "× start
     volume", the same number) and, for an osmotic run, that the slider sets V once.
+  - Axes box instead of the axes through the origin: of the cube [−L, L]³ (L = 1.2 × the
+    largest distance of the shape from the origin) the three faces on the far side of the
+    camera are drawn, light grey with grid lines at the ticks, tick labels along the outer
+    edges of the floor (x, y) and of a side wall (z). The box turns with the view; a wall
+    switches to the opposite face when the camera crosses its coordinate plane, so the walls
+    are always behind the shape. The home view (and `R`) shows the whole box (the shape looks
+    ~10 % smaller than before); when the box is rebuilt for a grown or shrunk shape, the
+    camera distance changes in proportion. The overlay text is drawn after the walls.
 
 ## Model choice: collaborator's version and the paper model (additions; defaults unchanged)
 

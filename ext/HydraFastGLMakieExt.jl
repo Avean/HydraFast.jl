@@ -285,7 +285,7 @@ mutable struct HydraViewer
     # 3D axes
     show_axes::Observable{Bool}
     axplots::Vector{Any}
-    axL::Float64                         # half-length of the axes (0: not built)
+    axbox::Any                           # _AxisBox of the axes box (nothing: not built)
     # colour field: ψ per face (legacy models) or φ per node (paper model)
     colorbar::Any
     nodal::Bool                          # the run shows the paper model's nodal φ
@@ -507,17 +507,22 @@ function _unique_edges(mesh::Mesh)
     return sort!(collect(s))
 end
 
+# Home view of the axes box with half-size L (fov 45°: the box with its labels fills the view;
+# the shape, radius L/AXIS_FILL, ~1/3 of it).
+function _home_camera(L::Float64)
+    d = 2.3 * L / tand(22.5)
+    az, el = deg2rad(-60.0), deg2rad(20.0)
+    eye = Vec3d(d * cos(el) * cos(az), d * cos(el) * sin(az), d * sin(el))
+    return (eye, Vec3d(0, 0, 0), Vec3d(0, 0, 1))
+end
+
 function _home_camera(snap::Snapshot)
     x = snap.x
     R = 0.0
     @inbounds for i in 1:3:length(x)
         R = max(R, sqrt(x[i]^2 + x[i+1]^2 + x[i+2]^2))
     end
-    R = max(R, 1e-3)
-    d = 2.4 * R / tand(22.5)                        # fov 45°: object fills ~40% of the view
-    az, el = deg2rad(-60.0), deg2rad(20.0)
-    eye = Vec3d(d * cos(el) * cos(az), d * cos(el) * sin(az), d * sin(el))
-    return (eye, Vec3d(0, 0, 0), Vec3d(0, 0, 1))
+    return _home_camera(AXIS_FILL * max(R, 1e-3))
 end
 
 function _default_mesh_dirs(outdir::AbstractString)
@@ -575,7 +580,7 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
                     false, false, false,
                     Float64(fontsize), nothing, nothing, nothing,
                     setup, Observable(infotext), live_kw, nothing,
-                    presets, dirs, nothing, nothing, nothing, snap, Observable(axes), Any[], 0.0,
+                    presets, dirs, nothing, nothing, nothing, snap, Observable(axes), Any[], nothing,
                     nothing, nodal, false, false, nothing, Any[], nothing, nothing, ropts, rparams)
     _fill_geometry!(v, snap)
     _fill_edges!(v, snap, false)
@@ -659,6 +664,14 @@ function _add_plots!(v::HydraViewer)
                        specular=Vec3f(0.15), shininess=16f0)
     v.edgeplot = linesegments!(scene, v.edgepos; color=(:black, 0.6), linewidth=0.6,
                                visible=v.show_edges, depth_shift=-1f-4)
+    _add_overlay!(v)
+    return v
+end
+
+# the overlay text: added (again) after any other plot, so it is drawn on top of them
+function _add_overlay!(v::HydraViewer)
+    scene = v.scene
+    v.textplot === nothing || delete!(scene, v.textplot)
     v.textplot = text!(scene, lift(vp -> Point2f(12, Makie.widths(vp)[2] - 10), scene,
                                    scene.viewport);
                        text=v.overlay, space=:pixel, align=(:left, :top), fontsize=v.fontsize,
@@ -671,6 +684,7 @@ function _set_mesh!(v::HydraViewer, mesh::Mesh, snap::Snapshot)
     for p in (v.meshplot, v.edgeplot, v.textplot)
         p === nothing || delete!(v.scene, p)
     end
+    v.textplot = nothing
     M = length(mesh.tris)
     v.mesh = mesh
     v.pos = Observable(Vector{Point3f}(undef, 3M))
@@ -682,6 +696,13 @@ function _set_mesh!(v::HydraViewer, mesh::Mesh, snap::Snapshot)
     _fill_edges!(v, snap, false)
     _add_plots!(v)
     v.home = _home_camera(snap)
+    if v.show_axes[]
+        _build_axes!(v, _extent(snap)[3]; rescale=false)    # box of the new shape
+    else
+        foreach(p -> delete!(v.scene, p), v.axplots)        # built when shown again
+        empty!(v.axplots)
+        v.axbox = nothing
+    end
     _reset_view!(v)
     return v
 end
@@ -1670,9 +1691,79 @@ function _poll_restart!(v::HydraViewer)
 end
 
 # ---------------------------------------------------------------------------------------------
-# 3D axes through the origin, with ticks; rebuilt when the shape outgrows them (or shrinks a lot)
+# 3D axes as a box behind the shape (as matplotlib's 3D axes): of each pair of opposite faces of
+# the cube [−L, L]³ around the origin the one on the far side of the camera is drawn (light fill,
+# grid lines at the ticks, outline), with the tick labels along the outer edges of the floor
+# (x, y) and of a side wall (z). The walls change sides when the camera crosses a coordinate
+# plane, so they are always behind the shape. Rebuilt when the shape outgrows the box (or
+# shrinks a lot).
 
 const AXIS_COLORS = (:firebrick, :forestgreen, :royalblue)
+const AXIS_WALL = Makie.RGBf(0.935, 0.935, 0.945)
+const AXIS_GRID = Makie.RGBAf(0.62, 0.62, 0.65, 0.9)
+const AXIS_EDGE = Makie.RGBf(0.45, 0.45, 0.48)
+const AXIS_FILL = 1.2          # box half-size L = AXIS_FILL × largest distance from the origin
+
+mutable struct _AxisBox
+    L::Float64
+    ticks::Vector{Float64}                    # tick values (inside (−L, L))
+    signs::NTuple{3,Int}                      # side (±1) of the back wall along x, y, z
+    walls::Observable{Vector{Point3f}}        # three quads
+    grid::Observable{Vector{Point3f}}         # grid segments on the walls
+    edges::Observable{Vector{Point3f}}        # outline segments of the walls
+    labpos::Observable{Vector{Point3f}}       # tick labels and axis names
+end
+
+# side of the back wall along each axis: opposite to the camera (seen from the box centre)
+_back_signs(eye) = (eye[1] > 0 ? -1 : 1, eye[2] > 0 ? -1 : 1, eye[3] > 0 ? -1 : 1)
+
+# the in-plane axes of the wall normal to axis d
+_wall_axes(d) = d == 1 ? (2, 3) : d == 2 ? (3, 1) : (1, 2)
+
+# point with coordinate `vd` along axis d, `va` along a, `vb` along b ({d, a, b} = {1, 2, 3})
+_pt(d, vd, a, va, b, vb) = Point3f(ntuple(i -> i == d ? vd : i == a ? va : vb, 3))
+
+# Geometry of the box with back walls on sides `s` (label order: x ticks, x, y ticks, y, z ticks, z).
+function _axis_geometry!(ab::_AxisBox, s::NTuple{3,Int})
+    L, t = ab.L, ab.ticks
+    walls, grid, edges = Point3f[], Point3f[], Point3f[]
+    for d in 1:3
+        a, b = _wall_axes(d)
+        w = s[d] * L
+        corners = ((-L, -L), (L, -L), (L, L), (-L, L))
+        for (ua, ub) in corners
+            push!(walls, _pt(d, w, a, ua, b, ub))
+        end
+        for i in 1:4
+            (ua, ub), (va, vb) = corners[i], corners[mod1(i + 1, 4)]
+            push!(edges, _pt(d, w, a, ua, b, ub), _pt(d, w, a, va, b, vb))
+        end
+        for u in t
+            push!(grid, _pt(d, w, a, u, b, -L), _pt(d, w, a, u, b, L))
+            push!(grid, _pt(d, w, a, -L, b, u), _pt(d, w, a, L, b, u))
+        end
+    end
+    o = 0.08L
+    lab = Point3f[]
+    for u in t                                       # x: outer floor edge across y
+        push!(lab, Point3f(u, -s[2] * (L + o), s[3] * (L + o)))
+    end
+    push!(lab, Point3f(0, -s[2] * (L + 3.5o), s[3] * (L + 3.5o)))
+    for u in t                                       # y: outer floor edge across x
+        push!(lab, Point3f(-s[1] * (L + o), u, s[3] * (L + o)))
+    end
+    push!(lab, Point3f(-s[1] * (L + 3.5o), 0, s[3] * (L + 3.5o)))
+    for u in t                                       # z: outer vertical edge of the y wall
+        push!(lab, Point3f(-s[1] * (L + o), s[2] * L, u))
+    end
+    push!(lab, Point3f(-s[1] * (L + 3.5o), s[2] * L, 0))
+    ab.signs = s
+    ab.walls[] = walls
+    ab.grid[] = grid
+    ab.edges[] = edges
+    ab.labpos[] = lab
+    return ab
+end
 
 function _nice_step(x::Float64)
     e = floor(log10(x))
@@ -1699,48 +1790,68 @@ function _extent(s::Snapshot)
     return lo, hi, sqrt(R2)
 end
 
-function _build_axes!(v::HydraViewer, R::Float64)
+# (Re)build the box for a shape of radius R. `rescale`: keep the box's size in the view (the
+# camera distance changes with the box); the home view always shows the whole box.
+function _build_axes!(v::HydraViewer, R::Float64; rescale::Bool=true)
     for p in v.axplots
         delete!(v.scene, p)
     end
     empty!(v.axplots)
-    R = max(R, 1e-3)
-    step = _nice_step(1.4R / 5)
-    n = ceil(Int, 1.4R / step)
-    L = n * step
-    tick = 0.03L
-    for d in 1:3
-        e = zeros(3)
-        e[d] = 1.0
-        t = zeros(3)
-        t[d == 3 ? 1 : 3] = tick                     # tick marks across the axis
-        segs = Point3f[Point3f((-L * e)...), Point3f((L * e)...)]
-        pos = Point3f[]
-        labels = String[]
-        for k in -n:n
-            k == 0 && continue
-            c = k * step * e
-            push!(segs, Point3f((c - t)...), Point3f((c + t)...))
-            push!(pos, Point3f((c + 2.5t)...))
-            push!(labels, _fmt_tick(k * step))
-        end
-        push!(pos, Point3f(((L + 3tick) * e)...))
-        push!(labels, ("x", "y", "z")[d])
-        col = AXIS_COLORS[d]
-        push!(v.axplots, linesegments!(v.scene, segs; color=col, linewidth=1.5, visible=v.show_axes))
-        push!(v.axplots, text!(v.scene, pos; text=labels, color=col, fontsize=11,
-                               align=(:center, :center), visible=v.show_axes))
+    old = v.axbox
+    L = AXIS_FILL * max(R, 1e-3)
+    if rescale && old !== nothing
+        c = v.cam
+        la = c.lookat[]
+        Makie.update_cam!(v.scene, c, la + (c.eyeposition[] - la) * (L / old.L), la)
     end
-    v.axL = L
+    v.home = _home_camera(L)
+    step = _nice_step(L / 4)
+    K = floor(Int, (L - 0.25step) / step)            # ticks strictly inside, clear of the corners
+    t = [k * step for k in -K:K]
+    E = Observable(Point3f[])
+    ab = _AxisBox(L, t, (0, 0, 0), Observable(Point3f[]), Observable(Point3f[]), E,
+                  Observable(Point3f[]))
+    _axis_geometry!(ab, _back_signs(v.cam.eyeposition[]))
+    names = ("x", "y", "z")
+    txt, cols, fs = String[], Symbol[], Float32[]
+    for d in 1:3
+        for u in t
+            push!(txt, _fmt_tick(u)); push!(cols, AXIS_COLORS[d]); push!(fs, 11)
+        end
+        push!(txt, names[d]); push!(cols, AXIS_COLORS[d]); push!(fs, 15)
+    end
+    faces = [GB.GLTriangleFace(4q + 1, 4q + 2, 4q + 3) for q in 0:2]
+    append!(faces, [GB.GLTriangleFace(4q + 1, 4q + 3, 4q + 4) for q in 0:2])
+    sc = v.scene
+    push!(v.axplots, mesh!(sc, ab.walls, faces; color=AXIS_WALL, shading=Makie.NoShading,
+                           visible=v.show_axes))
+    push!(v.axplots, linesegments!(sc, ab.grid; color=AXIS_GRID, linewidth=0.8,
+                                   depth_shift=-1f-4, visible=v.show_axes))
+    push!(v.axplots, linesegments!(sc, ab.edges; color=AXIS_EDGE, linewidth=1.2,
+                                   depth_shift=-2f-4, visible=v.show_axes))
+    push!(v.axplots, text!(sc, ab.labpos; text=txt, color=cols, fontsize=fs,
+                           align=(:center, :center), visible=v.show_axes))
+    v.axbox = ab
+    _add_overlay!(v)                                 # the overlay stays on top of the walls
     return v
 end
 
-# rebuild the axes if the shape no longer fits well (called with the overlay, ≤ 10 times/s)
+# rebuild the box if the shape no longer fits well (called with the overlay, ≤ 10 times/s)
 function _check_axes!(v::HydraViewer, R::Float64)
     v.show_axes[] || return
-    if v.axL == 0 || R > 0.92v.axL || R < 0.4v.axL
+    ab = v.axbox
+    if ab === nothing || R > 0.92ab.L || R < 0.6ab.L
         _build_axes!(v, R)
     end
+    return
+end
+
+# move the walls behind the shape when the camera has crossed a coordinate plane (every frame)
+function _update_axis_sides!(v::HydraViewer)
+    ab = v.axbox
+    (ab === nothing || !v.show_axes[]) && return
+    s = _back_signs(v.cam.eyeposition[])
+    s == ab.signs || _axis_geometry!(ab, s)
     return
 end
 
@@ -1906,6 +2017,7 @@ function _on_tick!(v::HydraViewer, tick)
     end
     dt = clamp(tick.delta_time, 0.0, 0.1)
     _camera_motion!(v, dt)
+    _update_axis_sides!(v)
     # new data
     if v.mode === :live
         v.restart === nothing || _poll_restart!(v)

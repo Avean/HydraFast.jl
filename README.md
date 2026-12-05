@@ -174,7 +174,9 @@ Everything can be changed in the window:
   while the simulation runs (an osmotic paper run: the slider sets V once).
 - **Shape** (right): "spherical" keeps the shape a sphere (nodes on |x| = R) from the next step
   on; off lets it deform freely again. New runs and Reset use this setting.
-- 3D axes with ticks (`A`) and the size of the shape in the overlay.
+- Axes box (`A`): the three walls of a box behind the shape with grids in the xy, yz and zx
+  planes and tick labels (as matplotlib's 3D axes). It turns with the view; the walls switch
+  sides so that they are always behind the shape. The size of the shape is in the overlay.
 
 Formulas give ψ at a node (the face value is the mean over its nodes) in the variables θ (polar
 angle from the north pole), φ (azimuth), x, y, z, r, with `+ − * / ^ %`, `√`, comparisons

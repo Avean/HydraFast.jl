@@ -598,6 +598,14 @@ equations without osmosis, run-panel slider changes the fixed V0, Reset keeps th
 back to osmotic swells (V/V(ref) 1.39 after ~1 time unit). Test: `build_state` of a fixed-volume
 paper setup keeps V0 and has no rupture even with S_T = 1e-6.
 
+GUI axes box (matplotlib style, replaces the axes through the origin; the user chose a box that
+turns with the view over a fixed background with the sphere turning instead): probe
+`verify_gui3/probe_axes.jl` (session scratch): walls behind the shape from 4 azimuths, from above
+and from below, after the → key, A toggle, overlay drawn last, box rebuilt ×1.5 scales the
+camera distance ×1.5. Frame time with continuous rotation (90°/s, icosphere 3, solver at full
+speed, 4+1 threads, this machine): mean 18.1 / 18.2 ms and p95 22.1 / 22.5 ms with the box off /
+on — the wall switching costs nothing measurable.
+
 ## Needs manual check on the user's PC
 
 - GUI viewer (`julia --project=examples -t 7,1 examples/live_viewer.jl 5`): look and layout of the
@@ -623,6 +631,8 @@ paper setup keeps V0 and has no rupture even with S_T = 1e-6.
   (λ = 1.2), D = 0.03, Emin = 0.02, icosphere 4, adaptive on, "Start new run": a stationary head
   should form (headless scans: P ≈ 0.74, max r / mean r ≈ 1.33, stationary from t ≈ 20); with
   Emin = 0 the spike grows until the solver stops.
+- Axes box (`A`): look of the walls, grid and labels at 1700×950 and on HiDPI, whether the home
+  view frame is right (the shape now ~1/3 of the view), turning with mouse and keys.
 
 ## Open questions for the user
 
