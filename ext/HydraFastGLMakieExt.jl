@@ -19,7 +19,8 @@ using HydraFast: LiveRunner, Snapshot, Run, Mesh, SimState, VolumeSchedule, Step
                  latest_snapshot, send_command!, start_live, stop_live!, live_status, live_error,
                  live_history, live_run, isrunning, save_run, load_run, SimSetup, build_state,
                  PSI_BUILTINS, read_psi_presets, save_psi_preset, parse_params, params_text,
-                 Options, Params, nnodes, ntris, psi_formula, psi_ic_formula
+                 Options, Params, nnodes, ntris, psi_formula, psi_ic_formula, MODEL_PRESETS,
+                 model_name, model_equations, model_constants, paper_uniform_phi
 using GLMakie
 using GLMakie: Makie
 using Printf
@@ -135,10 +136,12 @@ mutable struct _Restart
     paused::Bool                         # keep the new run paused
 end
 
-# Widgets of the setup panel (left column, live mode).
-struct _SetupUI
+# Widgets of the setup panel (left column, live mode) and the model chosen in it.
+mutable struct _SetupUI
+    model::Menu
     mesh_menu::Menu
     mesh_path::Textbox
+    psi_label::Label
     psi_menu::Menu
     formula::Textbox
     preset_name::Textbox
@@ -161,9 +164,21 @@ struct _SetupUI
     b_width::Textbox
     b_mode::Textbox
     b_use::Button
-    # model constants (η, κ0, κ1, σ0, α, β): used by new runs, "Apply now" changes the running one
+    # model constants (one field per name of the chosen model, see `_const_fields`): used by
+    # new runs, "Apply" changes the running one; rebuilt when the model changes
+    cgrid::GridLayout
+    cnames::Vector{Pair{Symbol,String}}  # field => label of the shown constants
     consts::Vector{Textbox}
+    cblocks::Vector{Any}                 # labels and fields of the constants (deleted on rebuild)
     apply::Button
+    # chosen model: its model switches (model, volume_model, source, v0_first, volume_formula),
+    # the constants not shown in the panel, and the start volume factor
+    mopts::Options
+    base::Params
+    V0factor::Float64
+    auto_formula::String                 # paper start formula set by the model choice …
+    saved_formula::String                # … and the built-in formula it replaced
+    updating::Bool                       # set while the widgets follow a run (no model choice)
 end
 
 # Target-volume controls of the run panel (live mode).
@@ -188,7 +203,8 @@ Handle returned by `viewer`/`replay`. Fields of interest: `fig`, `screen`, `scen
 the [`SimSetup`](@ref) of the current run, as far as known). Functions of the extension (get the
 module with `Base.get_extension(HydraFast, :HydraFastGLMakieExt)`): `screenshot`,
 `record_start!`, `record_stop!`, `export_mp4`, `set_autorotate!`, `show_index!`, `restart!`,
-`restart_pending`, `frame_stats`, `reset_frame_stats!`, `close`, `wait`, `isopen`.
+`reset_run!`, `restart_pending`, `show_equations!`, `open_equations_pdf`, `frame_stats`,
+`reset_frame_stats!`, `close`, `wait`, `isopen`.
 """
 mutable struct HydraViewer
     fig::Figure
@@ -266,6 +282,18 @@ mutable struct HydraViewer
     show_axes::Observable{Bool}
     axplots::Vector{Any}
     axL::Float64                         # half-length of the axes (0: not built)
+    # colour field: ψ per face (legacy models) or φ per node (paper model)
+    colorbar::Any
+    nodal::Bool                          # the run shows the paper model's nodal φ
+    # equations panel (row below the 3D view, built on demand)
+    eq_open::Bool
+    eq_pending::Bool                     # open, waiting for the LaTeX warm-up
+    eq_layout::Any
+    eq_blocks::Vector{Any}
+    eq_button::Any
+    eq_gap::Any                          # gap above the panel when it is shown
+    eq_opts::Options                     # model shown in the panel
+    eq_params::Params
 end
 
 Base.show(io::IO, v::HydraViewer) =
@@ -288,22 +316,29 @@ is stopped when the window closes); the solver runs on the default thread pool w
 renders on the main thread. `viewer(setup)` builds the state with [`build_state`](@ref) and
 takes the same keywords as the second form. Viewer keywords:
 `colormap=:viridis`, `colorrange=(0, 1)` (fixed range; toggle "auto range" in the GUI),
-`autorange=false`, `edges=false`, `size` (default `(1700, 950)` with the setup panel,
+`autorange` (default: on for the paper model's φ, off for ψ), `edges=false`, `size` (default `(1700, 950)` with the setup panel,
 `(1400, 900)` without), `framerate=60`, `vsync=false`,
 `outdir="out"` (screenshots, videos, saved runs), `title`, `focus=true`,
 `boost_priority=true` (Windows: raise the main/render thread to above-normal priority while a
 viewer is open, so busy solver/BLAS threads cannot delay frames), `hires_timer=true` (Windows:
 1 ms timer period while a viewer is open, for an even frame pace).
 
-Setup panel (left column, live mode; `setup_panel=false` hides it): choose the mesh, the
-initial ψ (built-in, saved formula, ψ stored in the file, or a typed formula, see
-[`psi_formula`](@ref)), Δt, V0 growth, integrator, adaptive Δt, Newton variant, volume and
-source model and the model constants, then "Start new run" (see [`restart!`](@ref)). Keywords:
+Setup panel (left column, live mode; `setup_panel=false` hides it): choose the model (a
+[`MODEL_PRESETS`](@ref) entry: fills the constants and V0 growth and sets the model options and
+start volume of the next run), the mesh, the initial ψ (built-in, saved formula, ψ stored in the
+file, or a typed formula, see [`psi_formula`](@ref); the paper model's nodal φ), Δt, V0 growth,
+integrator (the paper model and the collaborator's version: Euler only), adaptive Δt, Newton
+variant, volume and source model and the model constants (the paper model has its own set),
+then "Start new run" (see [`restart!`](@ref)). Keywords:
 `setup` (values shown in the panel; default: from `state`), `mesh_dirs` (folders whose `.off`
 and `.jld2` files are offered as meshes; default `\$HYDRA_REPO/meshes`, `\$HYDRA_REPO/data`
 and `outdir`), `presets_file` (named ψ formulas, see [`read_psi_presets`](@ref); default
 `<outdir>/initial_conditions.txt`). A new run keeps `record_every`, `steps_per_publish`,
 `max_steps`, `t_end`, `callback` and the current speed.
+
+The colour shows ψ per face, or φ per node for the paper model (auto colour range on).
+"Equations" (run panel) shows the equations and constants of the running model below the 3D
+view (see [`show_equations!`](@ref)); "Equations PDF" opens `docs/equations.pdf`.
 
 Controls: mouse drag rotates, right-drag pans, wheel zooms; ←/→ azimuth, ↑/↓ elevation
 (5° per press, smooth while held), +/− zoom, `R` reset view, `Space` pause/resume, `S` single
@@ -361,8 +396,11 @@ function _default_setup(st::SimState, Δt, schedule::VolumeSchedule)
     N = nnodes(st.mesh)
     k = findfirst(l -> 10 * 4^l + 2 == N, 0:7)
     mesh = k === nothing ? SimSetup().mesh : "icosphere $(k - 1)"
+    # paper model: start volume of the state (its schedule starts there); legacy: the reference's
+    f = st.opts.model === :paper ?
+        schedule.V0rest / (HydraFast.reference_target_volume(st.mesh, st.opts) / 1.5) : 1.5
     return SimSetup(mesh=mesh, dt=Float64(Δt), V0grad=schedule.V0grad, params=st.params,
-                    opts=st.opts)
+                    opts=st.opts, V0factor=f)
 end
 
 _state_info(mesh::Mesh) = "$(nnodes(mesh)) nodes, $(ntris(mesh)) faces"
@@ -486,7 +524,7 @@ end
 
 function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
                        owns_runner::Bool=false, run=nothing, colormap::Symbol=:viridis,
-                       colorrange=(0.0, 1.0), autorange::Bool=false, edges::Bool=false,
+                       colorrange=(0.0, 1.0), autorange=nothing, edges::Bool=false,
                        size=nothing, framerate::Real=60, vsync::Bool=false,
                        outdir::AbstractString="out", title::AbstractString="",
                        focus::Bool=true, fontsize::Real=14, boost_priority::Bool=true,
@@ -515,6 +553,10 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
     infotext = isempty(info) ? _state_info(mesh) : String(info)
     presets = presets_file === nothing ? joinpath(outdir, "initial_conditions.txt") : String(presets_file)
     dirs = mesh_dirs === nothing ? _default_mesh_dirs(outdir) : String.(collect(mesh_dirs))
+    setup = something(setup, SimSetup())
+    ropts, rparams = mode === :replay ? (run.opts, run.params) : (setup.opts, runner.params)
+    nodal = _is_nodal(mesh, snap)
+    autorange = something(autorange, nodal)          # φ of the paper model is not in [0, 1]
 
     v = HydraViewer(fig, nothing, ls, scene, cam, mesh, eds, pos, col, edgepos, show_edges, cmap,
                     crange, Observable(autorange), crange_fixed, overlay, mode, runner,
@@ -524,19 +566,26 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
                     zeros(3), 0.0, _home_camera(snap), String(outdir), nothing, "", UInt64(0),
                     false, false, false,
                     Float64(fontsize), nothing, nothing, nothing,
-                    something(setup, SimSetup()), Observable(infotext), live_kw, nothing,
-                    presets, dirs, nothing, nothing, nothing, snap, Observable(axes), Any[], 0.0)
+                    setup, Observable(infotext), live_kw, nothing,
+                    presets, dirs, nothing, nothing, nothing, snap, Observable(axes), Any[], 0.0,
+                    nothing, nodal, false, false, nothing, Any[], nothing, nothing, ropts, rparams)
     _fill_geometry!(v, snap)
     _fill_edges!(v, snap, false)
     _add_plots!(v)
     axes && _build_axes!(v, _extent(snap)[3])
 
-    Colorbar(fig[1, 2]; colormap=cmap, limits=crange, label="ψ", labelrotation=0, width=14,
-             height=Relative(0.6), tellheight=false, valign=:center)
-    _build_panel!(v, fig[1, 3])
-    _build_timebar!(v, fig[2, 1:3])
-    with_setup && _build_setup_panel!(v, fig[1, 0])
+    # layout: [setup panel | 3D view | colour bar | run panel], below the 3D view the equations
+    # panel (row 2, collapsed while closed), at the bottom the time bar
+    v.colorbar = Colorbar(fig[1, 2]; colormap=cmap, limits=crange, label=nodal ? "φ" : "ψ",
+                          labelrotation=0, width=14, height=Relative(0.6), tellheight=false,
+                          valign=:center)
+    _build_panel!(v, fig[1:2, 3])
+    v.eq_layout = GridLayout(fig[2, 1:2]; tellwidth=false, halign=:left)
+    _build_timebar!(v, fig[3, 1:3])
+    with_setup && _build_setup_panel!(v, fig[1:3, 0])
     colgap!(fig.layout, 12)
+    v.eq_gap = fig.layout.addedrowgaps[1]
+    _update_equations!(v)                            # closed: collapse its row
 
     Makie.update_cam!(scene, cam, v.home...)
     _connect_events!(v)
@@ -556,8 +605,40 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
     # One full collection now (loading GLMakie and compiling leave a large heap): otherwise the
     # first full GC hits a few seconds later as a ~0.5 s freeze of the running display.
     GC.gc(true)
+    _start_tex_warmup!()
     return v
 end
+
+# First use of LaTeX text compiles MathTeXEngine and Makie's glyph layout of it (~10 s); done on
+# a worker thread after the window is up, so the first opening of the equations panel freezes
+# the display for a few seconds only (Makie's text plot itself compiles on the main thread).
+# The panel waits for this task (`_tex_ready`), so MathTeXEngine is never used by two threads.
+const _TEX_WARMUP = Ref{Union{Nothing,Task}}(nothing)
+
+function _start_tex_warmup!()
+    _TEX_WARMUP[] === nothing || return
+    # without an interactive thread a :default task may run on the GUI thread itself
+    Threads.threadpool() === :interactive || return
+    _TEX_WARMUP[] = Threads.@spawn :default begin
+        try
+            s = Makie.LaTeXString(raw"$\dot{V} = \frac{1}{2}\,\mathrm{tr}(\varepsilon_k^2) - " *
+                                  raw"\alpha\varphi + D\,\Delta_{S_0}\varphi \in \mathbb{R}^3,\ " *
+                                  raw"\bar{E} \leftarrow \Vert x \Vert \geq S_T$")
+            Makie.MathTeXEngine.generate_tex_elements(s)
+            # Makie internal (as called for a Label); a changed signature only loses the warm-up
+            Makie.texelems_and_glyph_collection(s, 15.0f0, (:left, :center),
+                                                Makie.Quaternionf(0, 0, 0, 1),
+                                                Makie.RGBAf(0, 0, 0, 1), Makie.RGBAf(0, 0, 0, 0),
+                                                0.0f0, -1.0f0)
+        catch e
+            @debug "HydraFast viewer: LaTeX warm-up failed" exception = e
+        end
+        nothing
+    end
+    return
+end
+
+_tex_ready() = (t = _TEX_WARMUP[]; t === nothing || istaskdone(t))
 
 # The 3D plots of the current mesh (exploded P0 mesh, edges) and the overlay text (added last so
 # it is drawn on top).
@@ -739,6 +820,14 @@ function _build_panel!(v::HydraViewer, pos)
             end
         end
     end
+    beq, bpdf = _button_pair(g, nextrow(), "Equations", "Equations PDF")
+    v.eq_button = beq
+    on(beq.clicks) do _
+        _try(() -> show_equations!(v, !v.eq_open), v, "equations")
+    end
+    on(bpdf.clicks) do _
+        _try(() -> open_equations_pdf(v), v, "equations PDF")
+    end
     help = v.mode === :live ?
         "mouse: drag rotate, right-drag pan, wheel zoom\n←/→ azimuth, ↑/↓ elevation, +/− zoom\nR reset view, Space pause, S step\nE edges, A axes, P screenshot" :
         "mouse: drag rotate, right-drag pan, wheel zoom\n←/→ azimuth, ↑/↓ elevation, +/− zoom\nR reset view, Space play/stop\nE edges, A axes, P screenshot"
@@ -793,6 +882,20 @@ const SETUP_FIELD_W = 82
 const SETUP_FULL_W = 2SETUP_FIELD_W + SETUP_LABEL_W + 12       # spans columns 2:4
 const SETUP_PAD = (5, 5, 3, 3)
 const CONST_NAMES = (:η, :κ0, :κ1, :σ0, :α, :β)
+# constant fields of the panel (Params field => label): legacy models, paper model (the
+# constants of `params_text(p, opts)`)
+const LEGACY_CONSTS = Pair{Symbol,String}[n => string(n) for n in CONST_NAMES]
+const PAPER_CONSTS = Pair{Symbol,String}[:η => "η", :α => "α", :β => "β", :E0 => "E0",
+                                         :Emin => "Emin", :kp => "κ", :D => "D", :w0 => "w0",
+                                         :Π => "Π", :u => "u", :γ => "γ", :ST => "ST",
+                                         :Vreset => "Vreset"]
+_const_fields(o::Options) = o.model === :paper ? PAPER_CONSTS : LEGACY_CONSTS
+const MODEL_MENU = [("repo (Hydra_General)", "repo"), ("collaborator's version", "collaborator"),
+                    ("paper (Suppl. Text)", "paper")]
+# the paper's scheme and the collaborator's V0-first order are explicit Euler only
+_integrator_options(o::Options) = (o.model === :paper || o.v0_first) ? ["euler"] :
+                                  ["euler", "heun", "trbdf2"]
+_source_options(o::Options) = o.model === :paper ? ["n/a"] : ["legacy", "density"]
 const PERTURBATION_MENU = [("none", :none), ("random noise", :noise),
                            ("Gaussian bump at (θ0, φ0)", :bump), ("cap around (θ0, φ0)", :cap),
                            ("Legendre P_mode(cos θ)", :legendre),
@@ -867,11 +970,16 @@ _sbutton(pos, label) = Button(pos; label=label, fontsize=SETUP_FONTSIZE, tellwid
 function _build_setup_panel!(v::HydraViewer, pos)
     s = v.setup
     o0 = s.opts
+    paper0 = o0.model === :paper
     g = GridLayout(pos; tellheight=false, valign=:top, width=2SETUP_LABEL_W + 2SETUP_FIELD_W + 18)
     row = Ref(0)
     nextrow() = (row[] += 1)
     # --- new run ---
     _stitle(g[nextrow(), 1:4], "New run")
+    r = nextrow()
+    _slabel(g[r, 1], "model")
+    km = findfirst(o -> o[2] == model_name(o0), MODEL_MENU)
+    modmenu = _smenu(g[r, 2:4], MODEL_MENU, MODEL_MENU[km][1])
     r = nextrow()
     _slabel(g[r, 1], "mesh")
     mopts = _mesh_options(v)
@@ -890,7 +998,7 @@ function _build_setup_panel!(v::HydraViewer, pos)
     formula0 = b === nothing ? s.psi : PSI_BUILTINS[b].second
     kp = findfirst(o -> o[2] == formula0, popts)
     r = nextrow()
-    _slabel(g[r, 1], "initial ψ")
+    plabel = _slabel(g[r, 1], paper0 ? "initial φ" : "initial ψ")
     pmenu = _smenu(g[r, 2:4], popts, kp === nothing ? "" : popts[kp][1])
     kp === nothing && (pmenu.i_selected[] = 0)                  # typed formula: no entry
     r = nextrow()
@@ -911,7 +1019,7 @@ function _build_setup_panel!(v::HydraViewer, pos)
     v0tb = _stextbox(g[r, 4], _fmt_num(s.V0grad); validator=Float64)
     r = nextrow()
     _slabel(g[r, 1], "integrator")
-    imenu = _smenu(g[r, 2], ["euler", "heun", "trbdf2"], string(o0.integrator); width=SETUP_FIELD_W)
+    imenu = _smenu(g[r, 2], _integrator_options(o0), string(o0.integrator); width=SETUP_FIELD_W)
     _slabel(g[r, 3], "adaptive")
     ad = Toggle(g[r, 4]; active=o0.adaptive, halign=:left)
     r = nextrow()
@@ -921,7 +1029,8 @@ function _build_setup_panel!(v::HydraViewer, pos)
     vmenu = _smenu(g[r, 4], ["penalty", "constraint"], string(o0.volume); width=SETUP_FIELD_W)
     r = nextrow()
     _slabel(g[r, 1], "ψ source")
-    smenu = _smenu(g[r, 2], ["legacy", "density"], string(o0.source); width=SETUP_FIELD_W)
+    smenu = _smenu(g[r, 2], _source_options(o0), paper0 ? "n/a" : string(o0.source);
+                   width=SETUP_FIELD_W)
     r = nextrow()
     bstart = _sbutton(g[r, 1:2], "Start new run")
     breset = _sbutton(g[r, 3:4], "Reset")
@@ -948,15 +1057,9 @@ function _build_setup_panel!(v::HydraViewer, pos)
     _slabel(g[r, 3], "mode")
     bmode = _stextbox(g[r, 4], "2"; validator=Int)
     buse = _sbutton(g[nextrow(), 1:4], "→ formula (then Start new run)")
-    # --- model constants ---
+    # --- model constants (fields of the chosen model, built by `_build_consts!`) ---
     _stitle(g[nextrow(), 1:4], "Model constants")
-    consts = Textbox[]
-    for (i, name) in enumerate(CONST_NAMES)
-        c = isodd(i) ? 1 : 3
-        isodd(i) && nextrow()
-        _slabel(g[row[], c], string(name))
-        push!(consts, _stextbox(g[row[], c+1], _fmt_num(getfield(s.params, name)); validator=Float64))
-    end
+    cg = GridLayout(g[nextrow(), 1:4])
     bapply = _sbutton(g[nextrow(), 1:4], "Apply to the running simulation")
     Label(g[nextrow(), 1:4],
           "formula: θ, φ, x, y, z, r, π; + − * / ^, comparisons,\na ? b : c, sin, exp, min, clamp, rand, …";
@@ -965,10 +1068,16 @@ function _build_setup_panel!(v::HydraViewer, pos)
     colsize!(g, 3, Fixed(SETUP_LABEL_W))
     colgap!(g, 6)
     rowgap!(g, 5)
-    ui = _SetupUI(mmenu, mpath, pmenu, ftb, pname, bsave, dttb, v0tb, imenu, ad, nmenu, vmenu,
-                  smenu, bstart, breset, blevel, bamp, bkind, btheta, bphi, bwidth, bmode, buse,
-                  consts, bapply)
+    ui = _SetupUI(modmenu, mmenu, mpath, plabel, pmenu, ftb, pname, bsave, dttb, v0tb, imenu, ad,
+                  nmenu, vmenu, smenu, bstart, breset, blevel, bamp, bkind, btheta, bphi, bwidth,
+                  bmode, buse, cg, Pair{Symbol,String}[], Textbox[], Any[], bapply, o0, s.params,
+                  s.V0factor, "", "", false)
     v.sui = ui
+    _build_consts!(v, _const_fields(o0), s.params)
+    on(modmenu.selection) do name
+        (name === nothing || ui.updating) && return
+        _try(() -> _choose_model!(v, name), v, "model")
+    end
     on(bsave.clicks) do _
         _try(v, "save formula") do
             name = _text(pname)
@@ -992,10 +1101,16 @@ function _build_setup_panel!(v::HydraViewer, pos)
     end
     on(bapply.clicks) do _
         _try(v, "model constants") do
-            p = _consts_from_ui(v)
+            if !_panel_matches_run(v)
+                _message!(v, "the panel shows the constants of the $(model_name(ui.mopts)) model, " *
+                             "the simulation runs the $(model_name(v.setup.opts)) model: use Start new run")
+                return
+            end
+            p = _consts_from_ui(v, v.runner.params)
             if restart_pending(v)
                 _message!(v, "a new run is being prepared: apply the constants once it runs")
             elseif send_command!(v.runner, :params, p)
+                _update_equations!(v, v.setup.opts, p)
                 _message!(v, "model constants applied from the next step on")
             else
                 _message!(v, "the simulation has stopped: Reset or Start new run use these constants")
@@ -1031,17 +1146,144 @@ function _integer(tb::Textbox, what)
     return x
 end
 
-function _consts_from_ui(v::HydraViewer)
+# Constants from the panel's fields; constants without a field keep their value from `base`.
+function _consts_from_ui(v::HydraViewer, base::Params)
     ui = v.sui
-    vals = Dict{Symbol,Float64}(n => _number(ui.consts[i], string(n)) for (i, n) in enumerate(CONST_NAMES))
-    return Params(; vals..., ξ=v.runner.params.ξ)
+    vals = Dict{Symbol,Float64}(k => getfield(base, k) for k in fieldnames(Params))
+    for (i, (k, label)) in enumerate(ui.cnames)
+        t = _text(ui.consts[i])
+        x = tryparse(Float64, t)
+        if x === nothing || !HydraFast._param_value_ok(k, x)
+            hint = k === :ST ? " (Inf: no ruptures)" : k === :Vreset ? " (NaN: start volume)" : ""
+            throw(ArgumentError("$label: `$t` is not a number$hint"))
+        end
+        vals[k] = x
+    end
+    return Params(; vals...)
 end
 
 function _show_consts!(v::HydraViewer, p::Params)
     v.sui === nothing && return
-    for (i, n) in enumerate(CONST_NAMES)
-        Makie.unsafe_set!(v.sui.consts[i], _fmt_num(getfield(p, n)))
+    for (i, (k, _)) in enumerate(v.sui.cnames)
+        Makie.unsafe_set!(v.sui.consts[i], _fmt_num(getfield(p, k)))
     end
+    return
+end
+
+# The constant fields `fields` (label + text field each, two per row) showing `p`; rebuilt only
+# when the set changes.
+function _build_consts!(v::HydraViewer, fields::Vector{Pair{Symbol,String}}, p::Params)
+    ui = v.sui
+    if ui.cnames != fields
+        foreach(delete!, ui.cblocks)
+        empty!(ui.cblocks)
+        empty!(ui.consts)
+        cg = ui.cgrid
+        for (i, (k, label)) in enumerate(fields)
+            r, c = cld(i, 2), isodd(i) ? 1 : 3
+            push!(ui.cblocks, _slabel(cg[r, c], label))
+            tb = _stextbox(cg[r, c+1], _fmt_num(getfield(p, k)); validator=Float64)
+            push!(ui.cblocks, tb)
+            push!(ui.consts, tb)
+        end
+        trim!(cg)                            # rows of a longer previous set
+        colsize!(cg, 1, Fixed(SETUP_LABEL_W))
+        colsize!(cg, 3, Fixed(SETUP_LABEL_W))
+        colgap!(cg, 6)
+        rowgap!(cg, 5)
+        ui.cnames = copy(fields)
+    end
+    _show_consts!(v, p)
+    return
+end
+
+# true if the panel's constant fields are those of the running model (paper or legacy set)
+_panel_matches_run(v::HydraViewer) =
+    v.sui === nothing || _const_fields(v.sui.mopts) === _const_fields(v.setup.opts)
+
+_is_builtin_text(f::AbstractString) =
+    !isempty(f) && (HydraFast._builtin_name(f) !== nothing || any(p -> p.second == f, PSI_BUILTINS))
+
+# Options of a menu (kept if unchanged) and its selection: `select`, else the current one if
+# still offered, else the first option.
+function _set_options!(m::Menu, options::Vector{String}, select)
+    m.options[] == options || (m.options[] = options)
+    want = something(select, m.selection[], options[1])
+    i = something(findfirst(==(want), options), 1)
+    m.i_selected[] == i || (m.i_selected[] = i)
+    return
+end
+
+# Panel widgets for the model of `o` with constants `p`: model menu, integrator and source menus,
+# ψ/φ label and formula, constant fields. Sends nothing. `integrator`: entry to select (nothing:
+# keep the current one if the model allows it).
+function _set_panel_model!(v::HydraViewer, o::Options, p::Params; integrator=nothing)
+    ui = v.sui
+    paper = o.model === :paper
+    ui.mopts = o
+    ui.updating = true
+    try
+        k = findfirst(m -> m[2] == model_name(o), MODEL_MENU)
+        ui.model.i_selected[] == k || (ui.model.i_selected[] = k)
+        _set_options!(ui.integrator, _integrator_options(o), integrator)
+        _set_options!(ui.source, _source_options(o), paper ? "n/a" : string(o.source))
+    finally
+        ui.updating = false
+    end
+    ui.psi_label.text[] = paper ? "initial φ" : "initial ψ"
+    _build_consts!(v, _const_fields(o), p)
+    _adjust_formula!(v, paper, p, ui.V0factor)
+    return
+end
+
+# The paper model's φ is ~0.04, far from the built-in conditions (0/1): a built-in in the formula
+# field becomes the steady φ of the start stretch plus noise; leaving the paper model restores it.
+# A typed formula is kept.
+function _adjust_formula!(v::HydraViewer, paper::Bool, p::Params, V0factor::Float64)
+    ui = v.sui
+    f = _text(ui.formula)
+    if paper
+        _is_builtin_text(f) || return
+        φs = round(paper_uniform_phi(p, cbrt(V0factor)); sigdigits=3)
+        ui.saved_formula = f
+        ui.auto_formula = "$(φs) + 0.005*rand()"
+        ui.psi_menu.i_selected[] = 0
+        Makie.unsafe_set!(ui.formula, ui.auto_formula)
+    elseif !isempty(ui.auto_formula) && f == ui.auto_formula
+        f0 = ui.saved_formula
+        k = findfirst(o -> o[2] == f0, ui.psi_menu.options[])
+        ui.psi_menu.i_selected[] = something(k, 0)
+        Makie.unsafe_set!(ui.formula, f0)
+        ui.auto_formula = ""
+    end
+    return
+end
+
+# Model menu: the preset's constants, V0 growth, model options and start volume for the next run.
+function _choose_model!(v::HydraViewer, name::AbstractString)
+    ui = v.sui
+    pre = MODEL_PRESETS[name]
+    ui.base = pre.params
+    ui.V0factor = pre.V0factor
+    _set_panel_model!(v, pre.opts, pre.params)
+    Makie.unsafe_set!(ui.V0grad, _fmt_num(pre.V0grad))
+    note = ""
+    if pre.opts.model !== :paper && ui.adaptive.active[] && ui.integrator.selection[] != "trbdf2"
+        ui.adaptive.active[] = false         # legacy adaptive Δt needs TR-BDF2
+        note = " (adaptive Δt off: needs trbdf2 here)"
+    end
+    _message!(v, "model $name: constants, V0 growth and options set for \"Start new run\"" * note)
+    return
+end
+
+# The panel follows the run that just started (model, constants, start volume).
+function _sync_model_ui!(v::HydraViewer, p::Params)
+    ui = v.sui
+    ui === nothing && return
+    s = v.setup
+    ui.base = s.params
+    ui.V0factor = s.V0factor
+    _set_panel_model!(v, s.opts, p; integrator=string(s.opts.integrator))
     return
 end
 
@@ -1058,11 +1300,17 @@ function _setup_from_ui(v::HydraViewer)
     b === nothing || (psi = PSI_BUILTINS[b].first)       # built-in: use it by name
     sel(m) = Symbol(something(m.selection[], "?"))
     shape = v.vui === nothing ? v.setup.opts.shape : v.vui.sphere.active[] ? :sphere : :free
-    opts = Options(v.setup.opts; integrator=sel(ui.integrator), adaptive=ui.adaptive.active[],
-                   newton=sel(ui.newton), volume=sel(ui.volume), source=sel(ui.source),
+    mo = ui.mopts
+    paper = mo.model === :paper
+    opts = Options(v.setup.opts; model=mo.model, volume_model=mo.volume_model,
+                   v0_first=mo.v0_first, volume_formula=mo.volume_formula,
+                   source=paper ? mo.source : sel(ui.source),
+                   integrator=(paper || mo.v0_first) ? :euler : sel(ui.integrator),
+                   adaptive=ui.adaptive.active[], newton=sel(ui.newton), volume=sel(ui.volume),
                    shape=shape)
     return SimSetup(mesh=mesh, psi=psi, dt=_number(ui.dt, "Δt"),
-                    V0grad=_number(ui.V0grad, "V0 growth"), params=_consts_from_ui(v), opts=opts)
+                    V0grad=_number(ui.V0grad, "V0 growth"), params=_consts_from_ui(v, ui.base),
+                    opts=opts, V0factor=ui.V0factor)
 end
 
 # true while a text field or a menu of the setup panel has the keyboard
@@ -1074,7 +1322,8 @@ function _setup_has_focus(v::HydraViewer)
         tb.focused[] && return true
     end
     any(tb -> tb.focused[], ui.consts) && return true
-    for m in (ui.mesh_menu, ui.psi_menu, ui.integrator, ui.newton, ui.volume, ui.source, ui.b_kind)
+    for m in (ui.model, ui.mesh_menu, ui.psi_menu, ui.integrator, ui.newton, ui.volume, ui.source,
+              ui.b_kind)
         m.is_open[] && return true
     end
     return false
@@ -1194,19 +1443,33 @@ end
 
 Start the current run again from its first snapshot (positions, ψ, t), with the current
 options, Δt and target-volume settings, the model constants of the setup panel (those of the
-run without a panel) and the shape toggle; what "Reset" does, see [`restart!`](@ref).
+run without a panel, or if the panel shows the constants of another model) and the shape
+toggle; what "Reset" does, see [`restart!`](@ref). Paper model: nodal φ, and with the osmotic
+volume the first snapshot's volume and solute content (the volume after a rupture as in the
+run).
 """
 function reset_run!(v::HydraViewer; paused::Bool=false)
     s0 = v.snap0
     s0 === nothing && error("no initial snapshot")
     r = v.runner
     mesh, opts, sched, Δt = r.state.mesh, r.state.opts, r.schedule, r.Δt
-    params = v.sui === nothing ? r.params : _consts_from_ui(v)
+    params = _panel_matches_run(v) && v.sui !== nothing ? _consts_from_ui(v, r.params) : r.params
     v.vui === nothing || (opts = Options(opts; shape=v.vui.sphere.active[] ? :sphere : :free))
     info = v.info[]
-    builder = () -> (state=SimState(mesh, s0.x, s0.ψ; params=params, opts=opts, V0=sched.V0rest,
-                                    t=s0.t),
-                     dt=Δt, schedule=sched, info=info)
+    paper = opts.model === :paper
+    V0 = HydraFast.osmotic(opts) ? s0.V0 : sched.V0rest
+    Vr0 = paper ? r.state.paper.Vreset0 : NaN        # set when the state was built, never changed
+    builder = function ()
+        st = SimState(mesh, s0.x, s0.ψ; params=params, opts=opts, V0=V0, t=s0.t)
+        if paper
+            isnan(s0.S) || (st.paper.S = s0.S)
+            st.paper.Vreset0 = Vr0
+            # pressure of the start state: 0 for a new state (as `SimState`), the snapshot's for
+            # a continued run (as `build_state`)
+            s0.step == 0 || isnan(s0.p) || (st.p = s0.p)
+        end
+        return (state=st, dt=Δt, schedule=sched, info=info)
+    end
     _begin_restart!(v, v.setup, builder, paused)
     _message!(v, "restarting from t = $(s0.t) …")
     return v
@@ -1274,6 +1537,12 @@ function _poll_restart!(v::HydraViewer)
         v.owns_runner = true
         v.snap0 = snap
         _set_mesh!(v, r.state.mesh, snap)
+        nodal = _is_nodal(r.state.mesh, snap)
+        if nodal != v.nodal                      # ψ per face ↔ φ per node
+            v.nodal = nodal
+            v.colorbar.label[] = nodal ? "φ" : "ψ"
+            v.autorange[] = nodal
+        end
         v.setup = rs.setup
         v.info[] = rs.built.info
         v.follow = true
@@ -1292,7 +1561,8 @@ function _poll_restart!(v::HydraViewer)
         v.steps_per_s = NaN
         v.speedlabel === nothing || (v.speedlabel.text[] = _rtf_text(r.rtf, r.Δt))
         _sync_volume_ui!(v)
-        _show_consts!(v, r.params)
+        _sync_model_ui!(v, r.params)
+        _update_equations!(v, v.setup.opts, r.params)
         v.restart = nothing
         rs.paused || send_command!(r, :resume)
         _message!(v, "new run: " * rs.built.info)
@@ -1429,21 +1699,40 @@ end
 # ---------------------------------------------------------------------------------------------
 # geometry update (main thread, in place)
 
+# ψ per face (legacy models) or φ per node (paper model)
+_is_nodal(mesh::Mesh, s::Snapshot) = length(s.ψ) == nnodes(mesh)
+
 function _fill_geometry!(v::HydraViewer, s::Snapshot)
     x = s.x
     ψ = s.ψ
     pos = v.pos[]
     col = v.col[]
-    @inbounds for (k, t) in enumerate(v.mesh.tris)
-        b = 3k - 3
-        for j in 1:3
-            i = 3t[j] - 2
-            pos[b+j] = Point3f(x[i], x[i+1], x[i+2])
+    tris = v.mesh.tris
+    (length(x) == 3nnodes(v.mesh) && (length(ψ) == length(tris) || length(ψ) == nnodes(v.mesh))) ||
+        throw(DimensionMismatch("the snapshot does not match the displayed mesh"))
+    if _is_nodal(v.mesh, s)
+        # nodal φ: each vertex of the exploded mesh gets its node's value (smooth inside faces)
+        @inbounds for (k, t) in enumerate(tris)
+            b = 3k - 3
+            for j in 1:3
+                n = t[j]
+                i = 3n - 2
+                pos[b+j] = Point3f(x[i], x[i+1], x[i+2])
+                col[b+j] = Float32(ψ[n])
+            end
         end
-        c = Float32(ψ[k])
-        col[b+1] = c
-        col[b+2] = c
-        col[b+3] = c
+    else
+        @inbounds for (k, t) in enumerate(tris)
+            b = 3k - 3
+            for j in 1:3
+                i = 3t[j] - 2
+                pos[b+j] = Point3f(x[i], x[i+1], x[i+2])
+            end
+            c = Float32(ψ[k])
+            col[b+1] = c
+            col[b+2] = c
+            col[b+3] = c
+        end
     end
     v.show_edges[] && _fill_edges!(v, s, false)
     v.autorange[] && _auto_range!(v, s)
@@ -1555,6 +1844,7 @@ function _on_tick!(v::HydraViewer, tick)
             _update_slider_label!(v)
         end
     end
+    v.eq_pending && _tex_ready() && _update_equations!(v)
     # recording: read the last rendered frame
     # recording: frames on a fixed grid of 1/fps (2 ms tolerance for the jitter of the 60 Hz
     # tick); after a stall of more than two periods the grid restarts at the current tick
@@ -1707,7 +1997,12 @@ function _update_overlay!(v::HydraViewer, now::UInt64; force::Bool=false)
         @printf(io, "t = %.4f   step %d   Δt = %.4g\n", s.t, s.step, dt)
         @printf(io, "V0 = %.4f   V = %.4f\n", s.V0, s.V)
         lo, hi = extrema(s.ψ)
-        @printf(io, "ψ ∈ [%.3f, %.3f]\n", lo, hi)
+        if _is_nodal(v.mesh, s)                # paper model: nodal φ, pressure, solute content
+            @printf(io, "φ ∈ [%.4g, %.4g]\n", lo, hi)
+            @printf(io, "p = %.4g   S = %.4f\n", s.p, s.S)
+        else
+            @printf(io, "ψ ∈ [%.3f, %.3f]\n", lo, hi)
+        end
         xl, xh, R = _extent(s)
         @printf(io, "size x %.3f  y %.3f  z %.3f   max radius %.3f\n", xh[1] - xl[1], xh[2] - xl[2],
                 xh[3] - xl[3], R)
@@ -1734,6 +2029,90 @@ function _update_overlay!(v::HydraViewer, now::UInt64; force::Bool=false)
     txt = String(take!(io))
     txt == v.overlay[] || (v.overlay[] = txt)
     return
+end
+
+# ---------------------------------------------------------------------------------------------
+# equations panel (row below the 3D view) and the equations PDF
+
+"""
+    show_equations!(v::HydraViewer, open=true) -> v
+
+Show (or hide) the equations panel below the 3D view: the equations of the running model (replay:
+of the run) and its constants, see [`model_equations`](@ref) and [`model_constants`](@ref). The
+panel follows new runs, Reset and applied constants.
+"""
+function show_equations!(v::HydraViewer, open::Bool=true)
+    v.eq_open = open
+    v.eq_button === nothing || (v.eq_button.label[] = open ? "Hide equations" : "Equations")
+    _update_equations!(v)
+    return v
+end
+
+# (Re)build the panel for model `opts` with constants `params` (main thread); closed: collapse
+# its row. Waits (via the tick handler) for the LaTeX warm-up instead of compiling it here.
+function _update_equations!(v::HydraViewer, opts::Options=v.eq_opts, params::Params=v.eq_params)
+    v.eq_opts = opts
+    v.eq_params = params
+    gl = v.eq_layout
+    gl === nothing && return
+    foreach(delete!, v.eq_blocks)
+    empty!(v.eq_blocks)
+    trim!(gl)
+    top = v.fig.layout
+    if !v.eq_open
+        v.eq_pending = false
+        rowsize!(top, 2, Fixed(0))
+        rowgap!(top, 1, Fixed(0))
+        return
+    end
+    rowsize!(top, 2, Auto())
+    rowgap!(top, 1, v.eq_gap)
+    if !_tex_ready()
+        v.eq_pending = true
+        push!(v.eq_blocks, Label(gl[1, 1], "preparing the equations …"; halign=:left,
+                                 color=:gray40, tellwidth=false))
+        return
+    end
+    v.eq_pending = false
+    eqs = model_equations(opts, params)
+    h = cld(length(eqs), 2)                          # two columns of (name, formula)
+    push!(v.eq_blocks, Label(gl[1, 1:4], "Equations · $(model_name(opts)) model"; font=:bold,
+                             halign=:left, tellwidth=false))
+    for (i, (name, tex)) in enumerate(eqs)
+        r, c = i <= h ? (i + 1, 1) : (i - h + 1, 3)
+        push!(v.eq_blocks, Label(gl[r, c], name; fontsize=12, color=:gray35, halign=:right))
+        push!(v.eq_blocks, Label(gl[r, c+1], Makie.LaTeXString("\$" * tex * "\$"); fontsize=15,
+                                 halign=:left))
+    end
+    push!(v.eq_blocks, Label(gl[h+2, 1:4], "constants: " * model_constants(opts, params);
+                             fontsize=12, halign=:left, tellwidth=false))
+    colgap!(gl, 10)
+    colgap!(gl, 2, 36)
+    rowgap!(gl, 3)
+    return
+end
+
+_equations_pdf() = joinpath(pkgdir(HydraFast), "docs", "equations.pdf")
+
+# command that opens `path` in the system's viewer (returns at once)
+_open_cmd(path::AbstractString) =
+    Sys.iswindows() ? Cmd(["cmd", "/c", "start", "", path]) :
+    Sys.isapple() ? Cmd(["open", path]) : Cmd(["xdg-open", path])
+
+"""
+    open_equations_pdf(v::HydraViewer, path=<HydraFast>/docs/equations.pdf) -> path or nothing
+
+Open the equations of the three models (`docs/equations.pdf`) in the system's PDF viewer
+without waiting for it; a missing file is reported in the window (returns `nothing`).
+"""
+function open_equations_pdf(v::HydraViewer, path::AbstractString=_equations_pdf())
+    if !isfile(path)
+        _message!(v, "equations PDF not found: " * path)
+        return nothing
+    end
+    run(pipeline(_open_cmd(path); stdout=devnull, stderr=devnull); wait=false)
+    _message!(v, "opening " * path)
+    return String(path)
 end
 
 # ---------------------------------------------------------------------------------------------
