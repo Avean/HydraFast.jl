@@ -236,6 +236,10 @@ function main(level::Int, seconds::Float64)
     ui.b_kind.i_selected[] = findfirst(o -> o[2] === :bump, HFX.PERTURBATION_MENU)
     ui.b_use.clicks[] += 1
     check("ψ builder fills the formula field", startswith(HFX._text(ui.formula), "clamp(0.5 + 0.1*exp("))
+    ok = waitfor(() -> !HFX.restart_pending(v), 120)
+    check("the new initial condition is shown, paused (Play runs it)",
+          ok && v.runner !== r && v.runner.paused && v.runner.steps == 0 &&
+          startswith(v.setup.psi, "clamp(") && v.snap0.ψ == v.runner.state.ψ)
     ui.mesh_menu.i_selected[] = 2               # icosphere 2
     ui.integrator.i_selected[] = 3              # trbdf2
     ui.adaptive.active[] = true
@@ -249,14 +253,14 @@ function main(level::Int, seconds::Float64)
     check("new run steps and is displayed",
           waitfor(() -> r2.steps >= 5 && v.current === latest_snapshot(r2), 60))
     check("adaptive Δt in use", waitfor(() -> latest_snapshot(r2).stats.dt != r2.Δt, 30))
-    Makie.unsafe_set!(ui.formula, "foo(θ)")
-    ui.start.clicks[] += 1
+    Makie.unsafe_set!(ui.formula, "foo(θ)")     # typed + Enter: the preview fails
     waitfor(() -> !HFX.restart_pending(v), 60)
     check("invalid formula reported, current run kept",
           v.runner === r2 && occursin("unknown function", v.message) && isrunning(r2))
-    ui.reset.clicks[] += 1
-    check("Reset starts the run again from t = 0",
-          waitfor(() -> !HFX.restart_pending(v), 60) && v.runner !== r2 && v.snap0.t == 0.0)
+    v.resetbutton.clicks[] += 1
+    check("Reset (next to Pause) starts the run again from t = 0, still running",
+          waitfor(() -> !HFX.restart_pending(v), 60) && v.runner !== r2 && v.snap0.t == 0.0 &&
+          waitfor(() -> v.runner.steps > 0, 60))
     HFX.reset_frame_stats!(v)
     HFX.restart!(v, SimSetup(mesh=runfile, psi="file", opts=Options(threads=0, newton=NEWTON)))
     ok = waitfor(() -> !HFX.restart_pending(v), 300)
@@ -272,9 +276,22 @@ function main(level::Int, seconds::Float64)
     ui.save.clicks[] += 1
     check("formula saved and offered in the ψ menu",
           any(o -> o[1] == "selfcheck band (saved)", ui.psi_menu.options[]))
-    check("3D axes drawn", length(v.axplots) == 6 && v.axL > 0)
+    check("the typed formula is shown as a paused start state",
+          waitfor(() -> !HFX.restart_pending(v), 300) && v.runner.paused && v.setup.psi == "abs(z) < 0.2")
+    v.playbutton.clicks[] += 1                  # Play
+    check("Play runs it", waitfor(() -> v.runner.steps > 0, 60))
+    check("3D axes drawn (box: walls, grid, edges, labels)",
+          length(v.axplots) == 4 && v.axbox !== nothing && v.axbox.L > 0)
     v.vui.osc.active[] = true
     check("oscillating V0 switched on", waitfor(() -> v.runner.schedule.V0grad > 0, 10))
+    sch = v.runner.schedule
+    Makie.unsafe_set!(v.vui.amp, "7.5")         # typed amplitude + Enter
+    check("typed sawtooth amplitude 7.5 reaches the solver (same rest V0)",
+          waitfor(() -> (s2 = v.runner.schedule; s2.V0thresh ≈ s2.V0rest + 7.5 && s2.V0rest == sch.V0rest), 10))
+    Makie.unsafe_set!(v.vui.amp, "-1")
+    sleep(0.3)
+    check("a non-positive amplitude is refused",
+          v.runner.schedule.V0thresh ≈ v.runner.schedule.V0rest + 7.5 && HFX._text(v.vui.amp) == "7.5")
     v.vui.sphere.active[] = true
     onsphere(s) = (rr = [norm(s.x[3i-2:3i]) for i in 1:length(s.x)÷3];
                    maximum(rr) - minimum(rr) < 1e-12 * maximum(rr))

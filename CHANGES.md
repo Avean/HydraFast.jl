@@ -207,6 +207,16 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
     are always behind the shape. The home view (and `R`) shows the whole box (the shape looks
     ~10 % smaller than before); when the box is rebuilt for a grown or shrunk shape, the
     camera distance changes in proportion. The overlay text is drawn after the walls.
+  - Sawtooth amplitude: `SimSetup(V0amp=0.5)` (threshold = rest + V0amp; the default is the
+    reference's +0.5), field "V0 amp." in the setup panel and a typed "amplitude" field in the
+    run panel (any positive value, Enter applies it to the running sawtooth). The `:volume`
+    command keeps the current V0 when only the growth rate or the threshold of a running
+    sawtooth changes (before: only for the rate); above a lowered threshold it returns to the
+    rest value at the next step.
+  - A new initial condition in the setup panel (ψ menu, formula + Enter, "→ formula") is shown
+    at once as the start of a paused run (Play runs it); before, it was used only by "Start new
+    run". "Reset" moved from the setup panel to the run panel next to Pause/Step, and keeps a
+    paused run paused (before: it always started running).
 
 ## Model choice: collaborator's version and the paper model (additions; defaults unchanged)
 

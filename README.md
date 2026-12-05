@@ -162,20 +162,29 @@ Everything can be changed in the window:
 
 - **New run** (left): mesh (icospheres, the `.off`/`.jld2` files of `$HYDRA_REPO/meshes`,
   `$HYDRA_REPO/data` and `out/`, or a typed path), initial ψ (built-in, saved formula, ψ stored
-  in the file, or any formula), Δt, V0 growth, start V (start volume as a multiple of the
-  reference volume, with the stretch λ), integrator, adaptive Δt, Newton variant, volume and
-  source model, and V(t) for the paper model: "osmotic" (swelling with rupture) or "fixed V0"
-  (the sphere kept at start V, no osmosis or rupture). "Start new run" builds the state in the
-  background and switches over; "Reset" restarts the current run from its first snapshot (with
-  the constants in the panel).
+  in the file, or any formula), Δt, V0 growth, V0 amp. (sawtooth amplitude: V0 grows from its
+  rest value to rest + amp, then resets; 0.5 in the reference), start V (start volume as a
+  multiple of the reference volume, with the stretch λ), integrator, adaptive Δt, Newton
+  variant, volume and source model, and V(t) for the paper model: "osmotic" (swelling with
+  rupture) or "fixed V0" (the sphere kept at start V, no osmosis or rupture). A new initial
+  condition (ψ menu, formula + Enter, "→ formula") is shown on the shape at once as the start
+  of a paused run: Play runs it. "Start new run" builds the state from the whole panel in the
+  background and switches over, running.
 - **Initial ψ: level + perturbation**: constant level plus noise, a Gaussian bump or a cap at
-  (θ0, φ0), or a Legendre / azimuthal mode, with amplitude; "→ formula" writes the formula, which
-  "Save formula" can store under a name (`examples/initial_conditions.txt`).
+  (θ0, φ0), or a Legendre / azimuthal mode, with amplitude; "→ formula" writes the formula (and
+  shows it on the shape), which "Save formula" can store under a name
+  (`examples/initial_conditions.txt`).
 - **Model constants** η, κ0, κ1, σ0, α, β: used by new runs; "Apply to the running simulation"
   changes them from the next step on.
+- **Run** (right): Pause/Play (Space), Step (S, when paused) and Reset (the current run again
+  from its first snapshot, with the constants in the panel; a paused run stays paused). Speed
+  = simulated time per wall-clock second, from 0.01 to max (unthrottled): lower it to watch the
+  shape change slowly.
 - **Target volume V0** (right): constant V0 (slider, as a multiple of the reference volume) or
-  the oscillating sawtooth (grow by `V0grad·Δt` per step, back to the rest value after +0.5),
-  while the simulation runs (an osmotic paper run: the slider sets V once).
+  the oscillating sawtooth (grow by `V0grad·Δt` per step, back to the rest value after
+  + amplitude), while the simulation runs (an osmotic paper run: the slider sets V once). The
+  amplitude is typed (any positive value, Enter applies it; 0.5 in the reference); the label
+  shows it as a multiple of V(ref) and the cycle time amplitude/growth.
 - **Shape** (right): "spherical" keeps the shape a sphere (nodes on |x| = R) from the next step
   on; off lets it deform freely again. New runs and Reset use this setting.
 - Axes box (`A`): the three walls of a box behind the shape with grids in the xy, yz and zx

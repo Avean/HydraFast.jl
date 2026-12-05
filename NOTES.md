@@ -411,6 +411,27 @@ P > 0.4 over the last 10 time units. Scripts: `examples/head_formation/`; figure
      on this mesh is 1304 / 2608 (mean A0 = 6.13e-4), but the legacy source also weights the
      face-area variation of the icosphere (max/min 1.3).
 
+Default GUI model "repo-density" (σ0 = 1.562, source density), start ψ 0.05 + 0.01·rand, T = 60,
+Euler Δt = 0.02, chord Newton (2026-12-05; area = fraction with ψ > 0.5, head = contrast > 0.5
+and P > 0.4; icospheres 3 and 4 agree within 2 in t and 0.02 in P):
+
+| V0                                   | head from t | P    | area | note                     |
+|--------------------------------------|-------------|------|------|--------------------------|
+| constant 1.5·V                       | 28–30       | 0.75 | 0.22 | GUI start setting        |
+| constant 1.75·V                      | 6           | 0.56 | 0.42 | broad head               |
+| constant 2.0·V                       | —           | 0.34 | 0.65 | most of the shell        |
+| sawtooth grad 1, amp 0.5 (reference) | 14          | 0.70 | 0.28 |                          |
+| sawtooth grad 1, amp 1.0             | 8           | 0.64 | 0.33 |                          |
+| sawtooth grad 5, amp 1.0             | 7           | 0.65 | 0.33 | rate hardly matters      |
+| sawtooth grad 1, amp 1.5             | 6           | 0.61 | 0.37 |                          |
+| sawtooth grad 1, amp 2.08 (0.5·V)    | 5–6         | 0.56 | 0.43 | broad head               |
+| sawtooth grad 1, amp 4.15 (1·V)      | —           | 0    | 1    | uniform ψ ≈ 0.54         |
+| sawtooth grad 1, amp 8.3 / 16.6      | —           | 0    | 1    | uniform ψ 0.54 / 1       |
+| monopole start, constant 1.5·V       | at once     | 0.73 | 0.26 | kept                     |
+
+(V(reference) of icosphere 3 = 4.153; amp in volume units as `SimSetup.V0amp`.) A larger
+amplitude makes the head faster and broader; from ≈ 1·V on the whole shell switches on.
+
 Cost: icosphere 3, T = 50 (2500 Euler steps): 3–8 s per run; icosphere 4: 30–45 s;
 icosphere 5 (1 thread each, 6 runs in parallel): 75–114 ms per step while a pattern forms,
 24.5 ms when nothing changes; the viewer-path run alone 50 ms per step (T = 40 in 101 s).
@@ -644,6 +665,14 @@ on — the wall switching costs nothing measurable.
   Emin = 0 the spike grows until the solver stops.
 - Axes box (`A`): look of the walls, grid and labels at 1700×950 and on HiDPI, whether the home
   view frame is right (the shape now ~1/3 of the view), turning with mouse and keys.
+- Initial-condition preview, Reset and amplitude (2026-12-05): picking an initial ψ, typing a
+  formula + Enter or "→ formula" shows the new start on the shape, paused (Play runs it);
+  Reset next to Pause/Step; the run panel's "amplitude" field (type e.g. 2 + Enter with the
+  sawtooth on: the label shows the cycle time; default model, ψ 0.05 + 0.01·rand(): a head
+  from t ≈ 6–8) and the setup panel's "V0 amp." field; whether the run panel still fits.
+  Unattended: `examples/gui_selfcheck.jl 5 10` (chord), 40/40 checks (i7-9700K, `-t 7,1`); at
+  level 3 the two "display follows the solver" checks race (14 000 steps/s, snapshot changes
+  between frames) — run the self-check at level 5.
 
 ## Open questions for the user
 

@@ -148,6 +148,7 @@ mutable struct _SetupUI
     save::Button
     dt::Textbox
     V0grad::Textbox
+    V0amp::Textbox                       # sawtooth amplitude (threshold = rest + amp)
     integrator::Menu
     adaptive::Toggle
     newton::Menu
@@ -157,7 +158,6 @@ mutable struct _SetupUI
     startV::Textbox                      # start volume as a multiple of V(reference)
     lambda::Label                        # stretch λ = (start V)^(1/3)
     start::Button
-    reset::Button
     # initial ψ builder (level + perturbation → formula field)
     b_level::Textbox
     b_amp::Textbox
@@ -182,7 +182,8 @@ mutable struct _SetupUI
     V0factor::Float64
     auto_formula::String                 # paper start formula set by the model choice …
     saved_formula::String                # … and the built-in formula it replaced
-    updating::Bool                       # set while the widgets follow a run (no model choice)
+    updating::Bool                       # set while the widgets follow a run or code fills a
+                                         # field (no model choice, no initial-state preview)
 end
 
 # Target-volume controls of the run panel (live mode).
@@ -192,10 +193,13 @@ mutable struct _VolumeUI
     V0label::Label
     rate::Slider
     ratelabel::Label
+    amp::Textbox                         # sawtooth amplitude, typed (any positive value)
+    ampnote::Label
     sphere::Toggle                       # spherical shape constraint (Options.shape)
     vref::Float64                        # volume of the reference configuration
     V0val::Float64                       # rest/constant V0 in use (slider shows the nearest step)
     gval::Float64                        # growth rate in use when oscillating
+    aval::Float64                        # sawtooth amplitude: threshold = rest + aval
     updating::Bool                       # set while the widgets follow the runner (no commands)
 end
 
@@ -241,6 +245,7 @@ mutable struct HydraViewer
     play_rate::Float64
     play_pos::Float64
     playbutton::Union{Nothing,Button}
+    resetbutton::Union{Nothing,Button}   # live: Reset (next to Pause/Step)
     # frame statistics (main thread only)
     last_tick_ns::UInt64
     ring::Vector{Float64}
@@ -407,8 +412,9 @@ function _default_setup(st::SimState, Δt, schedule::VolumeSchedule)
     # paper model: start volume of the state (its schedule starts there); legacy: the reference's
     f = st.opts.model === :paper ?
         schedule.V0rest / (HydraFast.reference_target_volume(st.mesh, st.opts) / 1.5) : 1.5
+    amp = round(schedule.V0thresh - schedule.V0rest; sigdigits=12)
     return SimSetup(mesh=mesh, dt=Float64(Δt), V0grad=schedule.V0grad, params=st.params,
-                    opts=st.opts, V0factor=f)
+                    opts=st.opts, V0factor=f, V0amp=isfinite(amp) && amp > 0 ? amp : 0.5)
 end
 
 _state_info(mesh::Mesh) = "$(nnodes(mesh)) nodes, $(ntris(mesh)) faces"
@@ -574,7 +580,7 @@ function _build_viewer(mesh::Mesh, snap::Snapshot; mode::Symbol, runner=nothing,
     v = HydraViewer(fig, nothing, ls, scene, cam, mesh, eds, pos, col, edgepos, show_edges, cmap,
                     crange, Observable(autorange), crange_fixed, overlay, mode, runner,
                     owns_runner, run, nothing, 1, true, nothing, Observable(""), false, false,
-                    10.0, 1.0, nothing, UInt64(0), zeros(FRAME_RING), 0, 0, Float64[], false,
+                    10.0, 1.0, nothing, nothing, UInt64(0), zeros(FRAME_RING), 0, 0, Float64[], false,
                     UInt64(0), 0, UInt64(0), NaN, 0.0, Dict{Keyboard.Button,Float64}(),
                     zeros(3), 0.0, _home_camera(snap), String(outdir), nothing, "", UInt64(0),
                     false, false, false,
@@ -711,15 +717,17 @@ function _button(parent, label; kw...)
     return Button(parent; label=label, tellwidth=false, width=Relative(1), kw...)
 end
 
-# Two buttons side by side in one panel row (equal widths).
-function _button_pair(g, row, l1, l2)
+# Buttons side by side in one panel row (equal widths).
+function _button_row(g, row, labels::AbstractString...)
     sg = GridLayout(g[row, 1])
-    b1 = _button(sg[1, 1], l1)
-    b2 = _button(sg[1, 2], l2)
-    colsize!(sg, 1, Relative(0.5))
-    colsize!(sg, 2, Relative(0.5))
-    return b1, b2
+    n = length(labels)
+    bs = ntuple(i -> _button(sg[1, i], labels[i]), n)
+    for i in 1:n
+        colsize!(sg, i, Relative(1 / n))
+    end
+    return bs
 end
+_button_pair(g, row, l1, l2) = _button_row(g, row, l1, l2)
 
 # Toggle with a label in one panel row.
 function _toggle_row(g, row, active, label)
@@ -738,13 +746,20 @@ function _build_panel!(v::HydraViewer, pos)
           font=:bold, fontsize=16, halign=:left)
     if v.mode === :live
         # the closures read `v.runner` (not a captured runner): a new run replaces it
-        bplay, bstep = _button_pair(g, nextrow(), "Pause", "Step")
+        bplay, bstep, brun0 = _button_row(g, nextrow(), "Pause", "Step", "Reset")
         v.playbutton = bplay
+        v.resetbutton = brun0
         on(bplay.clicks) do _
             send_command!(v.runner, :toggle)
         end
         on(bstep.clicks) do _
             v.runner.paused ? send_command!(v.runner, :step) : _message!(v, "pause first (Space)")
+        end
+        on(brun0.clicks) do _
+            # back to the start of the current run; a paused run stays paused
+            _try(v, "reset") do
+                reset_run!(v; paused=v.runner.paused)
+            end
         end
         Label(g[nextrow(), 1], "speed (simulated time per second)"; halign=:left)
         idx0 = something(findfirst(==(v.runner.rtf), RTF_VALUES), length(RTF_VALUES))
@@ -1068,6 +1083,10 @@ function _build_setup_panel!(v::HydraViewer, pos)
     _slabel(g[r, 3], "V0 growth")
     v0tb = _stextbox(g[r, 4], _fmt_num(s.V0grad); validator=Float64)
     r = nextrow()
+    _slabel(g[r, 1], "V0 amp.")
+    amptb = _stextbox(g[r, 2], _fmt_num(s.V0amp); validator=Float64)
+    _slabel(g[r, 3:4], "sawtooth: rest → rest + amp")
+    r = nextrow()
     _slabel(g[r, 1], "start V")
     svtb = _stextbox(g[r, 2], _fmt_startV(s.V0factor); validator=Float64)
     lamlabel = _slabel(g[r, 3:4], _lambda_text(s.V0factor))
@@ -1088,8 +1107,7 @@ function _build_setup_panel!(v::HydraViewer, pos)
     _slabel(g[r, 3], "V(t)")
     vmmenu = _smenu(g[r, 4], _vmodel_options(o0), _vmodel_label(o0); width=SETUP_FIELD_W)
     r = nextrow()
-    bstart = _sbutton(g[r, 1:2], "Start new run")
-    breset = _sbutton(g[r, 3:4], "Reset")
+    bstart = _sbutton(g[r, 1:4], "Start new run")
     Label(g[nextrow(), 1:4], v.info; halign=:left, fontsize=11, color=:gray30, tellwidth=false,
           word_wrap=true)
     # --- initial ψ builder ---
@@ -1112,7 +1130,7 @@ function _build_setup_panel!(v::HydraViewer, pos)
     bwidth = _stextbox(g[r, 2], "30"; validator=Float64)
     _slabel(g[r, 3], "mode")
     bmode = _stextbox(g[r, 4], "2"; validator=Int)
-    buse = _sbutton(g[nextrow(), 1:4], "→ formula (then Start new run)")
+    buse = _sbutton(g[nextrow(), 1:4], "→ formula (shown on the shape)")
     # --- model constants (fields of the chosen model, built by `_build_consts!`) ---
     _stitle(g[nextrow(), 1:4], "Model constants")
     cg = GridLayout(g[nextrow(), 1:4])
@@ -1124,8 +1142,8 @@ function _build_setup_panel!(v::HydraViewer, pos)
     colsize!(g, 3, Fixed(SETUP_LABEL_W))
     colgap!(g, 6)
     rowgap!(g, 5)
-    ui = _SetupUI(modmenu, mmenu, mpath, plabel, pmenu, ftb, pname, bsave, dttb, v0tb, imenu, ad,
-                  nmenu, vmenu, smenu, vmmenu, svtb, lamlabel, bstart, breset, blevel, bamp, bkind,
+    ui = _SetupUI(modmenu, mmenu, mpath, plabel, pmenu, ftb, pname, bsave, dttb, v0tb, amptb,
+                  imenu, ad, nmenu, vmenu, smenu, vmmenu, svtb, lamlabel, bstart, blevel, bamp, bkind,
                   btheta, bphi, bwidth, bmode, buse, cg, Pair{Symbol,String}[], Textbox[], Any[],
                   bapply, o0, s.params, s.V0factor, "", "", false)
     v.sui = ui
@@ -1170,8 +1188,7 @@ function _build_setup_panel!(v::HydraViewer, pos)
                                clamp=true)
             psi_formula(f)
             pmenu.i_selected[] = 0
-            Makie.unsafe_set!(ftb, f)
-            _message!(v, "initial ψ formula set; \"Start new run\" uses it")
+            Makie.unsafe_set!(ftb, f)            # → preview of the new start state
         end
     end
     on(bapply.clicks) do _
@@ -1197,10 +1214,10 @@ function _build_setup_panel!(v::HydraViewer, pos)
             restart!(v, _setup_from_ui(v))
         end
     end
-    on(breset.clicks) do _
-        _try(v, "reset") do
-            reset_run!(v)
-        end
+    # a new initial condition (ψ menu, formula + Enter, ψ builder) is shown at once as the start
+    # of a paused run; Play runs it
+    on(ftb.stored_string) do _
+        ui.updating || _preview_start!(v)
     end
     return g
 end
@@ -1316,6 +1333,11 @@ end
 # field becomes the steady φ of the start stretch plus noise; leaving the paper model restores it.
 # A typed formula is kept.
 function _adjust_formula!(v::HydraViewer, paper::Bool, p::Params, V0factor::Float64)
+    _quietly(() -> _adjust_formula_now!(v, paper, p, V0factor), v.sui)
+    return
+end
+
+function _adjust_formula_now!(v::HydraViewer, paper::Bool, p::Params, V0factor::Float64)
     ui = v.sui
     f = _text(ui.formula)
     if paper
@@ -1337,8 +1359,35 @@ function _set_auto_formula!(v::HydraViewer, p::Params, V0factor::Float64)
     ui = v.sui
     φs = round(paper_uniform_phi(p, cbrt(V0factor)); sigdigits=3)
     ui.auto_formula = "$(φs) + 0.005*rand()"
-    ui.psi_menu.i_selected[] = 0
-    Makie.unsafe_set!(ui.formula, ui.auto_formula)
+    _quietly(ui) do
+        ui.psi_menu.i_selected[] = 0
+        Makie.unsafe_set!(ui.formula, ui.auto_formula)
+    end
+    return
+end
+
+# run `f` with `ui.updating` set: fields filled by code start no preview
+function _quietly(f, ui::_SetupUI)
+    old = ui.updating
+    ui.updating = true
+    try
+        f()
+    finally
+        ui.updating = old
+    end
+    return
+end
+
+# New initial condition: the panel's setup as a paused run, so the shape shows its start state
+# (Play runs it). Nothing happens while a new run is being prepared.
+function _preview_start!(v::HydraViewer)
+    if restart_pending(v)
+        _message!(v, "a new run is being prepared: set the initial condition once it is shown")
+        return
+    end
+    _try(v, "initial condition") do
+        restart!(v, _setup_from_ui(v); paused=true)
+    end
     return
 end
 
@@ -1398,6 +1447,9 @@ function _sync_model_ui!(v::HydraViewer, p::Params)
     ui.V0factor = s.V0factor
     _show_startV!(v, s.V0factor)
     _set_panel_model!(v, s.opts, p; integrator=string(s.opts.integrator))
+    # adaptive Δt with the integrator (an adaptive toggle left on beside a run's Euler would make
+    # the next panel setup invalid)
+    _quietly(() -> ui.adaptive.active[] == s.opts.adaptive || (ui.adaptive.active[] = s.opts.adaptive), ui)
     return
 end
 
@@ -1424,15 +1476,17 @@ function _setup_from_ui(v::HydraViewer)
                    shape=shape)
     return SimSetup(mesh=mesh, psi=psi, dt=_number(ui.dt, "Δt"),
                     V0grad=_number(ui.V0grad, "V0 growth"), params=_consts_from_ui(v, ui.base),
-                    opts=opts, V0factor=_startV_from_ui(ui))
+                    opts=opts, V0factor=_startV_from_ui(ui),
+                    V0amp=_number(ui.V0amp, "V0 amplitude"))
 end
 
 # true while a text field or a menu of the setup panel has the keyboard
 function _setup_has_focus(v::HydraViewer)
+    v.vui === nothing || !v.vui.amp.focused[] || return true      # run panel's amplitude field
     ui = v.sui
     ui === nothing && return false
-    for tb in (ui.mesh_path, ui.formula, ui.preset_name, ui.dt, ui.V0grad, ui.startV, ui.b_level,
-               ui.b_amp, ui.b_theta, ui.b_phi, ui.b_width, ui.b_mode)
+    for tb in (ui.mesh_path, ui.formula, ui.preset_name, ui.dt, ui.V0grad, ui.V0amp, ui.startV,
+               ui.b_level, ui.b_amp, ui.b_theta, ui.b_phi, ui.b_width, ui.b_mode)
         tb.focused[] && return true
     end
     any(tb -> tb.focused[], ui.consts) && return true
@@ -1456,9 +1510,18 @@ function _build_volume_panel!(v::HydraViewer, g, nextrow)
     lV0 = Label(g[nextrow(), 1], ""; halign=:left, fontsize=12)
     srate = Slider(g[nextrow(), 1]; range=1:length(GROWTH_VALUES), startvalue=4)
     lrate = Label(g[nextrow(), 1], ""; halign=:left, fontsize=12)
+    # sawtooth amplitude: typed, so that any (large) value can be given; Enter applies it
+    sg = GridLayout(g[nextrow(), 1])
+    Label(sg[1, 1], "amplitude"; halign=:left, fontsize=12)
+    tamp = Textbox(sg[1, 2]; stored_string="0.5", validator=Float64, width=70, fontsize=12,
+                   halign=:left, textpadding=(4, 4, 2, 2))
+    lamp = Label(sg[1, 3], ""; halign=:left, fontsize=12, tellwidth=false)
+    colsize!(sg, 1, Auto())
+    colsize!(sg, 2, Auto())
     Label(g[nextrow(), 1], "shape"; halign=:left, font=:bold)
     tsph = _toggle_row(g, nextrow(), false, "spherical (nodes on a sphere)")
-    v.vui = ui = _VolumeUI(tosc, sV0, lV0, srate, lrate, tsph, 1.0, NaN, GROWTH_VALUES[4], false)
+    v.vui = ui = _VolumeUI(tosc, sV0, lV0, srate, lrate, tamp, lamp, tsph, 1.0, NaN,
+                           GROWTH_VALUES[4], 0.5, false)
     _sync_volume_ui!(v)
     on(_ -> _send_volume!(v), tosc.active)
     on(sV0.value) do i
@@ -1468,6 +1531,23 @@ function _build_volume_panel!(v::HydraViewer, g, nextrow)
     on(srate.value) do i
         ui.updating || (ui.gval = GROWTH_VALUES[i])
         _send_volume!(v)
+    end
+    on(tamp.stored_string) do txt
+        ui.updating && return
+        a = tryparse(Float64, String(strip(something(txt, ""))))
+        if a === nothing || !isfinite(a) || a <= 0
+            _message!(v, "amplitude: give a positive number")
+            Makie.unsafe_set!(tamp, _fmt_num(ui.aval))   # back to the value in use
+            return
+        end
+        a == ui.aval && return
+        ui.aval = a
+        # only a running sawtooth gets the new threshold (a constant or osmotic V is left alone)
+        if ui.osc.active[] && !(v.runner !== nothing && HydraFast.osmotic(v.runner.state.opts))
+            _send_volume!(v)
+        else
+            _volume_labels!(v)
+        end
     end
     on(tsph.active) do on_
         ui.updating && return
@@ -1492,15 +1572,17 @@ function _volume_labels!(v::HydraViewer)
         ui.V0label.text[] = @sprintf("osmotic V: slider sets V = %.4g (%.2f × V(ref)) once",
                                      ui.V0val, f)
         ui.ratelabel.text[] = "growth: not used (osmotic V(t))"
+        ui.ampnote.text[] = "not used"
         return
     end
     ui.V0label.text[] = @sprintf("%s V0 = %.4g  (%.2f × V(ref))", osc ? "rest" : "constant",
                                  ui.V0val, f)
     g = ui.gval
-    cyc = 0.5 / g
+    a = ui.aval
     ui.ratelabel.text[] = osc ?
-        @sprintf("growth %g /t, +0.5 then reset: cycle %.3g t", g, cyc) :
+        @sprintf("growth %g /t, +%.4g then reset: cycle %.3g t", g, a, a / g) :
         @sprintf("growth %g /t (when oscillating)", g)
+    ui.ampnote.text[] = @sprintf("= %.3g × V(ref)", a / ui.vref)
     return
 end
 
@@ -1513,8 +1595,11 @@ function _sync_volume_ui!(v::HydraViewer)
     sch = r.schedule
     ui.V0val = sch.V0rest
     sch.V0grad > 0 && (ui.gval = sch.V0grad)
+    amp = sch.V0thresh - sch.V0rest
+    sch.V0grad > 0 && isfinite(amp) && amp > 0 && (ui.aval = round(amp; sigdigits=12))
     ui.updating = true
     try
+        Makie.unsafe_set!(ui.amp, _fmt_num(ui.aval))
         ui.sphere.active[] = r.state.opts.shape === :sphere
         ui.osc.active[] = sch.V0grad > 0
         set_close_to!(ui.V0, argmin(abs.(VOL_FACTORS .* ui.vref .- sch.V0rest)))
@@ -1534,7 +1619,7 @@ function _send_volume!(v::HydraViewer)
         return
     end
     g = ui.osc.active[] ? ui.gval : 0.0
-    send_command!(v.runner, :volume, VolumeSchedule(ui.V0val; V0grad=g)) ||
+    send_command!(v.runner, :volume, VolumeSchedule(ui.V0val; V0grad=g, V0thresh=ui.V0val + ui.aval)) ||
         _message!(v, "the simulation has stopped: use Reset or Start new run")
     _volume_labels!(v)
     return
@@ -1686,7 +1771,7 @@ function _poll_restart!(v::HydraViewer)
         _update_equations!(v, v.setup.opts, r.params)
         v.restart = nothing
         rs.paused || send_command!(r, :resume)
-        _message!(v, "new run: " * rs.built.info)
+        _message!(v, "new run: " * rs.built.info * (rs.paused ? " (paused: Play runs it)" : ""))
     end
     return
 end
