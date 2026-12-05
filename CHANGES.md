@@ -204,8 +204,10 @@ an option or a preset.
   - the paper's mesh refinement (edge splitting) is not implemented.
 - `Options(model = :paper, adaptive = true)`: the same splitting scheme with Δt from a local
   error estimate (h²/(h + h_prev)·‖φ̇ⁿ⁺¹ − φ̇ⁿ‖∞ and the same for V, tolerances `rtol`/`atol`);
-  a step whose shape solve fails is repeated with Δt/2. Fixed Δt (the default) is the paper's
-  scheme exactly.
+  a step whose shape solve fails is repeated with Δt/2; a step that ends in a rupture is
+  repeated with Δt/4 until Δt ≤ 1e-3 (ruptures located in time; long steps overshoot the stress
+  through the lagged stiffness of the splitting and would rupture where short steps do not).
+  Fixed Δt (the default) is the paper's scheme exactly.
 - Element backends carry a material (`AnalyticElements(MembraneMaterial())`,
   `ADElements(LegacyMaterial())`); the legacy material is bit-identical to before (tested).
 - Snapshots have the pressure `p` and the osmolyte content `S` (NaN where not defined); run files

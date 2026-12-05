@@ -174,6 +174,45 @@ end
                                             opts=Options(model=:paper))
 end
 
+@testset "adaptive Δt: ruptures are located, spurious ones avoided" begin
+    # start of bench/paper_bench.jl on icosphere(2): stretch 1.1, φ = steady + 0.01·monopole
+    function start(p, o)
+        X, _, m = _ico_paper(2)
+        φ = paper_uniform_phi(p, 1.1) .+ 0.01 .* initial_phi("monopole", X)
+        st = SimState(m, 1.1 .* X, φ; params=p, opts=o,
+                      V0=1.1^3 * total_volume(SignedVolume(), m, m.X0))
+        solve_equilibrium!(st, LinearFaces(paper_coefficients!(st.κ, st, st.ψ)), st.V0)
+        return st
+    end
+    # first rupture: (time, Δt of that step), or (NaN, NaN) if none until T
+    function first_rupture(st; T, Δt=nothing)
+        sched = VolumeSchedule(st.V0)
+        h = 0.01
+        while st.t < T - 1e-12
+            if Δt === nothing
+                stats, h = adaptive_step!(st, h, sched; tstop=T)
+                st.paper.ruptures > 0 && return st.t, stats.dt
+            else
+                step!(st, Δt, sched)
+                st.paper.ruptures > 0 && return st.t, Δt
+            end
+        end
+        return NaN, NaN
+    end
+    # ST just above the largest stress of a fine fixed-step run: long adaptive steps overshoot
+    # it (the lagged stiffness of the splitting); event location removes the false rupture
+    p = Params(ST=0.121)
+    @test isnan(first_rupture(start(p, Options(model=:paper)); T=4.0, Δt=0.0025)[1])
+    @test isnan(first_rupture(start(p, Options(model=:paper, adaptive=true)); T=4.0)[1])
+    # a real rupture: found by both, at nearly the same time, with a short step
+    p = Params(ST=0.1)
+    tf, _ = first_rupture(start(p, Options(model=:paper)); T=2.0, Δt=0.0025)
+    ta, hr = first_rupture(start(p, Options(model=:paper, adaptive=true, rtol=1e-5, atol=1e-6)); T=2.0)
+    @test 1.0 < tf < 1.5
+    @test abs(ta - tf) < 0.02
+    @test hr <= HydraFast._RUPTURE_DT
+end
+
 @testset "v0_first (collaborator's order)" begin
     X, T, m = _ico_paper(2)
     ψ = initial_psi(:monopole, X, T)

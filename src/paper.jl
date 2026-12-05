@@ -191,6 +191,9 @@ Steady φ of a sphere uniformly stretched by `λ = r/R` (the paper's initial con
 """
 paper_uniform_phi(p::Params, λ::Real) = p.kp / p.α * (λ^2 - 1)^2 / 2 + p.w0 / p.α
 
+# time resolution of ruptures in adaptive runs (see `adaptive_step_paper!`)
+const _RUPTURE_DT = 1e-3
+
 _paper_reset_volume(st::SimState) = isnan(st.params.Vreset) ? st.paper.Vreset0 : st.params.Vreset
 
 """
@@ -256,6 +259,12 @@ max-norm), and likewise for the osmotic volume. A step is rejected and repeated 
 `h` when `err > atol + rtol·max|φ|` (`Options.atol`, `rtol`); `h` stays in
 [`dtmin`, `dtmax`] and ends exactly at `tstop`. The first step and the step after a rupture
 have no rate history and are accepted with the given `h`.
+
+Ruptures are located in time: a step that ends in a rupture is repeated with `h/4` until
+`h ≤ $(_RUPTURE_DT)` (or `dtmin`). With a long step the shape is computed with the stiffness of
+the start of the step (the splitting's O(Δt) lag), which can push the stress over `ST` where
+short steps stay below it; such a spurious rupture disappears when the step is shortened.
+A step whose shape solve fails (`NewtonConvergenceError`) is repeated with `h/2`.
 """
 function adaptive_step_paper!(st::SimState, h::Real, sched::VolumeSchedule; tstop::Real=Inf)
     opts = st.opts
@@ -264,7 +273,15 @@ function adaptive_step_paper!(st::SimState, h::Real, sched::VolumeSchedule; tsto
     x0 = copy(st.x)
     φ0 = copy(st.ψ)
     V00, S0, p0, t0, step0 = st.V0, pd.S, st.p, st.t, st.step
-    Vs0, rup0, Vrate0 = st.V0_solved, pd.ruptures, pd.Vrate
+    Vs0, rup0, Vrate0, hr0 = st.V0_solved, pd.ruptures, pd.Vrate, pd.have_rate
+    function restore!()                       # back to the start of the step
+        st.x .= x0
+        st.ψ .= φ0
+        st.V0, pd.S, st.p, st.t, st.step = V00, S0, p0, t0, step0
+        st.V0_solved, pd.ruptures, pd.Vrate, pd.have_rate = Vs0, rup0, Vrate0, hr0
+        invalidate_factorization!(st)
+        return nothing
+    end
     rejected = 0
     while true
         rem = Float64(tstop) - st.t
@@ -274,17 +291,19 @@ function adaptive_step_paper!(st::SimState, h::Real, sched::VolumeSchedule; tsto
             stats = step_paper!(st, hs, sched)
         catch err
             (err isa NewtonConvergenceError && hs > opts.dtmin) || rethrow()
-            # Newton failed (TASK.md §6): restore and retry with half the step
-            st.x .= x0
-            st.ψ .= φ0
-            st.V0, pd.S, st.p, st.t, st.step = V00, S0, p0, t0, step0
-            st.V0_solved, pd.ruptures, pd.Vrate = Vs0, rup0, Vrate0
-            invalidate_factorization!(st)
+            restore!()                        # Newton failed (TASK.md §6): half the step
             h = max(hs / 2, opts.dtmin)
             rejected += 1
             continue
         end
         ruptured = pd.ruptures != rup0
+        hev = max(_RUPTURE_DT, opts.dtmin)
+        if ruptured && hs > hev
+            restore!()                        # locate the rupture with shorter steps
+            h = max(hs / 4, hev)
+            rejected += 1
+            continue
+        end
         fac = _FAC_MAX
         if pd.have_rate && !ruptured
             hp = pd.hprev
@@ -302,12 +321,7 @@ function adaptive_step_paper!(st::SimState, h::Real, sched::VolumeSchedule; tsto
             end
             fac = ratio > 0 ? clamp(_FAC_SAFETY / sqrt(ratio), _FAC_MIN, _FAC_MAX) : _FAC_MAX
             if ratio > 1 && hs > opts.dtmin
-                # reject: restore the state of the start of the step
-                st.x .= x0
-                st.ψ .= φ0
-                st.V0, pd.S, st.p, st.t, st.step = V00, S0, p0, t0, step0
-                st.V0_solved, pd.ruptures, pd.Vrate = Vs0, rup0, Vrate0
-                invalidate_factorization!(st)
+                restore!()                    # error too large: shorter step
                 h = max(hs * fac, opts.dtmin)
                 rejected += 1
                 continue
@@ -318,7 +332,7 @@ function adaptive_step_paper!(st::SimState, h::Real, sched::VolumeSchedule; tsto
         end
         pd.have_rate = !ruptured
         pd.hprev = hs
-        hnext = ruptured ? opts.dtmin * 10 : clamp(hs * fac, opts.dtmin, opts.dtmax)
+        hnext = ruptured ? hev : clamp(hs * fac, opts.dtmin, opts.dtmax)
         # a step shortened to hit tstop does not limit the next one
         hs < h && !ruptured && (hnext = max(hnext, h))
         return StepStats(newton_its=stats.newton_its, factorizations=stats.factorizations,

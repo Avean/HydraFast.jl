@@ -172,7 +172,8 @@ The models fix \emph{what} is computed in a step; HydraFast changes only \emph{h
   \item optional, behind \code{Options}: adaptive $\Delta t$ (legacy: TR-BDF2 with an embedded
     error estimate; paper: the same splitting scheme with $\Delta t$ from the estimate
     $\mathrm{err}\approx \frac{h^2}{h+h_{prev}}\,\|\dot\varphi^{n+1}-\dot\varphi^{n}\|_\infty$ and
-    likewise for $V$; steps with Newton failure are repeated with $h/2$), the exact volume
+    likewise for $V$; steps with Newton failure are repeated with $h/2$, a step ending in a
+    rupture with shorter steps until $h\le10^{-3}$, which locates the rupture in time), the exact volume
     constraint instead of the penalty (\code{volume=:constraint}) and a spherical shape
     (\code{shape=:sphere}).
 \end{itemize}
