@@ -919,8 +919,9 @@ const PAPER_CONSTS = Pair{Symbol,String}[:η => "η", :α => "α", :β => "β", 
                                          :Π => "Π", :u => "u", :γ => "γ", :ST => "ST",
                                          :Vreset => "Vreset"]
 _const_fields(o::Options) = o.model === :paper ? PAPER_CONSTS : LEGACY_CONSTS
-const MODEL_MENU = [("repo (Hydra_General)", "repo"), ("collaborator's version", "collaborator"),
-                    ("paper (Suppl. Text)", "paper")]
+const MODEL_MENU = [("repo (Hydra_General)", "repo"),
+                    ("repo, mesh-independent", "repo-density"),
+                    ("collaborator's version", "collaborator"), ("paper (Suppl. Text)", "paper")]
 # the paper's scheme and the collaborator's V0-first order are explicit Euler only
 _integrator_options(o::Options) = (o.model === :paper || o.v0_first) ? ["euler"] :
                                   ["euler", "heun", "trbdf2"]

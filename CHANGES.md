@@ -192,6 +192,13 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
     by the model choice), with the stretch λ = (start V)^(1/3) next to it; the paper model's
     automatic start φ follows it. The run panel's V0 labels say "× V(ref)" (was "× start
     volume", the same number) and, for an osmotic run, that the slider sets V once.
+  - Model `"repo-density"` (`MODEL_PRESETS`, GUI menu "repo, mesh-independent"): the repo
+    model with the source normalised by the face area (`source = :density`, σ0·W_k/A0_k) and
+    σ0 = 1.562 = 20 × 0.0781, the mean face area of the reference mesh `IC_Even81`
+    (`MEAN_FACE_AREA_EVEN81`), so on that mesh the mean source is the repository's. It is the
+    start model of `examples/live_viewer.jl` (new 4th argument `model`; `repo` gives the
+    reference exactly). The library defaults (`Options()`, `Params()`) are unchanged.
+    `model_name` returns `"repo-density"` for `source = :density` without `v0_first`.
   - Axes box instead of the axes through the origin: of the cube [−L, L]³ (L = 1.2 × the
     largest distance of the shape from the origin) the three faces on the far side of the
     camera are drawn, light grey with grid lines at the ticks, tick labels along the outer

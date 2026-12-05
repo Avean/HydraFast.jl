@@ -1,6 +1,6 @@
 # Paper model (Options(model = :paper), src/paper.jl): membrane element, P1 matrices, the φ step,
 # osmotic bookkeeping and rupture, adaptive Δt, run files, setups, model presets and equations.
-using HydraFast, Test, LinearAlgebra, Random, SparseArrays
+using HydraFast, Test, LinearAlgebra, Random, SparseArrays, JLD2
 
 const _HFP = HydraFast
 
@@ -275,7 +275,7 @@ end
 end
 
 @testset "model presets and equations" begin
-    @test Set(keys(MODEL_PRESETS)) == Set(["repo", "collaborator", "paper"])
+    @test Set(keys(MODEL_PRESETS)) == Set(["repo", "repo-density", "collaborator", "paper"])
     for (name, mp) in MODEL_PRESETS
         @test model_name(mp.opts) == name
         eqs = model_equations(mp.opts, mp.params)
@@ -292,4 +292,29 @@ end
           Params(kp=3.0, ST=0.5)
     # the repo preset is the default model (reference results unchanged)
     @test MODEL_PRESETS["repo"].opts == Options() && MODEL_PRESETS["repo"].params == Params()
+    @test model_name(Options(source=:density)) == "repo-density"
+end
+
+@testset "mesh-independent repo preset (repo-density)" begin
+    pre = MODEL_PRESETS["repo-density"]
+    @test pre.opts == Options(source=:density) && pre.params == Params(σ0=1.562)
+    # σ0 = 20 × mean face area of the reference mesh IC_Even81
+    ref = JLD2.load(joinpath(@__DIR__, "data", "ref_IC_Even81.jld2"))
+    mref = _HFP.Mesh(ref["X0"], ref["tris"])
+    @test isapprox(pre.params.σ0, Params().σ0 * sum(mref.A0) / length(mref.A0); rtol=1e-3)
+    @test _HFP.MEAN_FACE_AREA_EVEN81 == 0.0781
+    # monopole, t = 1: area-weighted mean ψ the same on icosphere(2) and (3) (legacy: −25 %)
+    function meanpsi(level, p)
+        X, T, m = _ico_paper(level)
+        st = SimState(m, X, initial_psi(:monopole, X, T); params=p.params, opts=p.opts)
+        sched = VolumeSchedule(st.V0)
+        for _ in 1:50
+            step!(st, 0.02, sched)
+        end
+        return sum(m.A0 .* st.ψ) / sum(m.A0)
+    end
+    a2, a3 = meanpsi(2, pre), meanpsi(3, pre)
+    @test isapprox(a2, a3; rtol=0.05)
+    l2, l3 = meanpsi(2, MODEL_PRESETS["repo"]), meanpsi(3, MODEL_PRESETS["repo"])
+    @test l3 < 0.8l2
 end

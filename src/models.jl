@@ -17,10 +17,24 @@ struct ModelPreset
 end
 
 """
+    MEAN_FACE_AREA_EVEN81
+
+Mean face area of the reference mesh `IC_Even81` of `Hydra_General` (`data/IC_Even81.jld2`:
+area 12.3396 over 158 faces = 0.07810, rounded). The source of the `"repo-density"` preset is
+calibrated with it.
+"""
+const MEAN_FACE_AREA_EVEN81 = 0.0781
+
+"""
     MODEL_PRESETS
 
 The models of the GUI's model choice:
 - `"repo"` — `Hydra_General` as in the reference repository (the default of HydraFast),
+- `"repo-density"` — the same with the source normalised by the face area, σ0·W_k/A0_k
+  (`source = :density`), so the chemistry does not depend on the mesh resolution; σ0 =
+  20 × [`MEAN_FACE_AREA_EVEN81`](@ref) = 1.562, so on the reference mesh the mean source is that
+  of the repository (each face differs by its area ratio A0_k/Ā0). The start model of the GUI
+  (`examples/live_viewer.jl`),
 - `"collaborator"` — the collaborator's version of `Hydra_General` (zip, `hydra_3d_main.jl`):
   η = 1000, κ1 = 150, σ0 = 50, source σ0·W/A0 (`source = :density`), reference volume formula,
   target volume advanced before the shape solve, start volume V(reference), pumping 1 per unit
@@ -33,6 +47,12 @@ const MODEL_PRESETS = Dict(
                           "Hydra_General (repository): ψ per face, κ(ψ)·A0·(tr G² + (tr G)²), " *
                           "source σ0·W, no diffusion, V0 sawtooth",
                           Params(), Options(), 1.5, 0.0),
+    "repo-density" => ModelPreset("repo-density",
+                                  "Hydra_General with the source normalised by the face area " *
+                                  "(σ0·W/A0, independent of the mesh resolution), σ0 = 20 × " *
+                                  "mean face area of IC_Even81 = 1.562",
+                                  Params(σ0=1.562), Options(source=:density),   # 20 × 0.0781
+                                  1.5, 0.0),
     "collaborator" => ModelPreset("collaborator",
                                   "Hydra_General, collaborator's version: source σ0·W/A0, " *
                                   "η = 1000, κ1 = 150, σ0 = 50, V0 advanced before the solve",
@@ -48,12 +68,13 @@ const MODEL_PRESETS = Dict(
 """
     model_name(opts) -> String
 
-`"paper"` for `model = :paper`; otherwise `"collaborator"` when the options match that preset's
-model switches, else `"repo"`.
+`"paper"` for `model = :paper`; otherwise the legacy preset whose model switches the options
+have: `"collaborator"` (`source = :density`, `v0_first`), `"repo-density"` (`source = :density`),
+else `"repo"`. The constants are not looked at.
 """
 function model_name(o::Options)
     o.model === :paper && return "paper"
-    (o.source === :density && o.v0_first) && return "collaborator"
+    o.source === :density && return o.v0_first ? "collaborator" : "repo-density"
     return "repo"
 end
 

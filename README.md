@@ -95,12 +95,13 @@ run  = simulate(st, 2.0; saveat=0.1)           # adaptive Δt up to t = 2
 
 ### Models
 
-Three models are available (`MODEL_PRESETS`, the "model" menu of the GUI); the equations of
+Four models are available (`MODEL_PRESETS`, the "model" menu of the GUI); the equations of
 each are in [`docs/equations.pdf`](docs/equations.pdf) and `model_equations(opts, params)`.
 
 | preset | model | switch |
 |---|---|---|
 | `"repo"` | `Hydra_General` of the reference repository (default) | `Options()` |
+| `"repo-density"` | the same with the source normalised by the face area, σ0·W/A0 (independent of the mesh resolution), σ0 = 20 × 0.0781 (mean face area of `IC_Even81`) = 1.562; start model of the GUI | `Options(source=:density)` + `Params(σ0=1.562)` |
 | `"collaborator"` | collaborator's version: source σ0·W/A0, η = 1000, κ1 = 150, σ0 = 50, V0 advanced before the solve | `Options(source=:density, v0_first=true)` + its `Params` |
 | `"paper"` | Supplementary Text of the manuscript: nodal φ with diffusion, E(φ)/2·tr ε², osmotic swelling with rupture | `Options(model=:paper)` |
 
@@ -146,14 +147,17 @@ threads for the solver, 1 for the window):
 ```
 julia --project=examples -e 'using Pkg; Pkg.instantiate()'
 julia --project=examples -t 7,1 examples/live_viewer.jl 5        # icosphere level 5 (10 242 nodes)
+julia --project=examples -t 7,1 examples/live_viewer.jl 4 monopole 0.02 repo   # the reference model exactly
 julia --project=examples -t 7,1 examples/live_viewer.jl 3 "θ < π/3 ? 1 : 0" 0.02
 julia --project=examples -t 7,1 examples/live_viewer.jl $env:HYDRA_REPO/data/IC_Even81.jld2 monopole
 julia --project=examples examples/replay.jl out/run.jld2 --mp4 out/run.mp4
 julia --project=examples -t 7,1 examples/gui_selfcheck.jl 5 10   # unattended check, ~3 min
 ```
 
-`live_viewer.jl [mesh] [ψ] [Δt]`: mesh is an icosphere level or a file (`.off`, a Hydra_General
-initial condition `.jld2`, a saved run), ψ a built-in name, a formula or `file`.
+`live_viewer.jl [mesh] [ψ] [Δt] [model]`: mesh is an icosphere level or a file (`.off`, a
+Hydra_General initial condition `.jld2`, a saved run), ψ a built-in name, a formula or `file`,
+model a `MODEL_PRESETS` name (default `repo-density`, the mesh-independent repo model; `repo`
+for the reference exactly).
 Everything can be changed in the window:
 
 - **New run** (left): mesh (icospheres, the `.off`/`.jld2` files of `$HYDRA_REPO/meshes`,

@@ -19,7 +19,7 @@
 \begin{document}
 \maketitle
 
-\noindent HydraFast offers three models (GUI: \emph{model} menu of the setup panel; scripts:
+\noindent HydraFast offers four models (GUI: \emph{model} menu of the setup panel; scripts:
 \code{MODEL\_PRESETS} in \code{src/models.jl}):
 \begin{center}\small
 \begin{tabular}{@{}lll@{}}
@@ -27,6 +27,7 @@
 name & source & switch \\
 \midrule
 \code{repo} & reference repository (default) & \code{Options()} \\
+\code{repo-density} & \code{repo}, mesh-independent source (GUI start) & \code{Options(source=:density)}, $\sigma_0=1.562$ \\
 \code{collaborator} & collaborator's \code{Hydra\_General} & \code{Options(source=:density, v0\_first=true)} \\
 \code{paper} & manuscript, Supplementary Text & \code{Options(model=:paper)} \\
 \bottomrule
@@ -71,6 +72,18 @@ no diffusion of $\psi$.
   x^{n+1} &= \argmin_x E(x;\psi^{n+1},V_0^n), \qquad V_0^{n+1}\ \text{by the sawtooth.}
 \end{align*}
 Constants: $\eta=100$, $\kappa_0=5$, $\kappa_1=50$, $\sigma_0=20$, $\alpha=1$, $\beta=5$, $\Delta t=0.02$.
+
+\section{Model \code{repo-density} (mesh-independent)}\label{sec:repodensity}
+The equations of Section~\ref{sec:repo} with the source normalised by the reference face area,
+so that it is an energy density and the chemistry does not depend on the mesh resolution:
+\begin{equation}
+  \dot\psi_k = \sigma_0\,\frac{W_k(x)}{A^0_k} - \alpha\,\psi_k,\quad \psi_k\in[0,1],\qquad
+  \sigma_0 = 20\cdot\bar A^0_{\mathrm{Even81}} = 20\cdot 0.0781 = 1.562 \lbl{\code{source=:density}}
+\end{equation}
+with $\bar A^0_{\mathrm{Even81}}$ the mean face area of the reference mesh \code{IC\_Even81}: on
+that mesh the mean source equals that of \code{repo} (each face differs by $A^0_k/\bar A^0$).
+The source $\sigma_0 W_k$ of \code{repo} shrinks with the face area, $4\times$ per refinement
+level. All other equations and constants as in \code{repo}.
 
 \section{Model \code{collaborator}}\label{sec:collab}
 The collaborator's \code{Hydra\_General} (\code{hydra\_3d\_main.jl}) has the equations of

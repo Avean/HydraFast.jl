@@ -598,6 +598,17 @@ equations without osmosis, run-panel slider changes the fixed V0, Reset keeps th
 back to osmotic swells (V/V(ref) 1.39 after ~1 time unit). Test: `build_state` of a fixed-volume
 paper setup keeps V0 and has no rupture even with S_T = 1e-6.
 
+Mesh-independent repo model (`MODEL_PRESETS["repo-density"]`, the user's choice: a new preset,
+start model of the GUI; library defaults unchanged): source σ0·W_k/A0_k with σ0 = 20 × 0.0781
+(mean face area of IC_Even81) = 1.562. Monopole start, constant V0 = 1.5·V(ref), Euler Δt =
+0.02, chord Newton (`scratch norm/compare.jl`), area-weighted mean ψ at t = 20 (north / south):
+repo IC_Even81 0.267 (0.501 / 0.027), icosphere 2 0.121, 3 0.0145, 4 0.0036 (the head is gone,
+N = S); repo-density IC_Even81 0.285 (0.542 / 0.021), icosphere 2 0.284, 3 0.275, 4 0.282,
+5 0.284 (0.553 / 0.019). So on the reference mesh it is within 7 % of the repo, and on
+icospheres 2–5 within 3 % of each other (icosphere 5: 38 s for T = 20). Test: σ0 matches the
+mean face area of `test/data/ref_IC_Even81.jld2`; mean ψ at t = 1 equal on icospheres 2 and 3
+within 5 % (legacy: −25 %).
+
 GUI axes box (matplotlib style, replaces the axes through the origin; the user chose a box that
 turns with the view over a fixed background with the sphere turning instead): probe
 `verify_gui3/probe_axes.jl` (session scratch): walls behind the shape from 4 azimuths, from above
