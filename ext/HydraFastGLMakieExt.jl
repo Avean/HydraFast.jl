@@ -153,6 +153,9 @@ mutable struct _SetupUI
     newton::Menu
     volume::Menu
     source::Menu
+    vmodel::Menu                         # target volume: osmotic (paper model) or fixed V0
+    startV::Textbox                      # start volume as a multiple of V(reference)
+    lambda::Label                        # stretch λ = (start V)^(1/3)
     start::Button
     reset::Button
     # initial ψ builder (level + perturbation → formula field)
@@ -172,7 +175,8 @@ mutable struct _SetupUI
     cblocks::Vector{Any}                 # labels and fields of the constants (deleted on rebuild)
     apply::Button
     # chosen model: its model switches (model, volume_model, source, v0_first, volume_formula),
-    # the constants not shown in the panel, and the start volume factor
+    # the constants not shown in the panel, and the start volume factor of the model choice
+    # (the "start V" field is what a new run uses)
     mopts::Options
     base::Params
     V0factor::Float64
@@ -327,9 +331,13 @@ Setup panel (left column, live mode; `setup_panel=false` hides it): choose the m
 [`MODEL_PRESETS`](@ref) entry: fills the constants and V0 growth and sets the model options and
 start volume of the next run), the mesh, the initial ψ (built-in, saved formula, ψ stored in the
 file, or a typed formula, see [`psi_formula`](@ref); the paper model's nodal φ), Δt, V0 growth,
-integrator (the paper model and the collaborator's version: Euler only), adaptive Δt, Newton
-variant, volume and source model and the model constants (the paper model has its own set),
-then "Start new run" (see [`restart!`](@ref)). Keywords:
+start V (start/rest target volume as a multiple of the reference volume, with the stretch
+λ = (start V)^(1/3)), integrator (the paper model and the collaborator's version: Euler only),
+adaptive Δt, Newton variant, volume and source model, V(t) (paper model: "osmotic" swelling with
+rupture, or "fixed V0" = `volume_model = :schedule`: the target volume stays at start V, or
+follows the sawtooth with V0 growth > 0, and the run panel's V0 slider changes it; the legacy
+models: "fixed V0" only) and the model constants (the paper model has its own set), then
+"Start new run" (see [`restart!`](@ref)). Keywords:
 `setup` (values shown in the panel; default: from `state`), `mesh_dirs` (folders whose `.off`
 and `.jld2` files are offered as meshes; default `\$HYDRA_REPO/meshes`, `\$HYDRA_REPO/data`
 and `outdir`), `presets_file` (named ψ formulas, see [`read_psi_presets`](@ref); default
@@ -896,6 +904,26 @@ const MODEL_MENU = [("repo (Hydra_General)", "repo"), ("collaborator's version",
 _integrator_options(o::Options) = (o.model === :paper || o.v0_first) ? ["euler"] :
                                   ["euler", "heun", "trbdf2"]
 _source_options(o::Options) = o.model === :paper ? ["n/a"] : ["legacy", "density"]
+# target volume ("V(t)" menu): the paper model's osmotic swelling with rupture, or a prescribed
+# target volume (`volume_model = :schedule`: start V, constant or sawtooth with V0 growth, the
+# run panel's V0 slider); the legacy models have only the latter
+const VMODEL_OSMOTIC = "osmotic"
+const VMODEL_FIXED = "fixed V0"
+_vmodel_options(o::Options) = o.model === :paper ? [VMODEL_OSMOTIC, VMODEL_FIXED] : [VMODEL_FIXED]
+_vmodel_label(o::Options) = HydraFast.osmotic(o) ? VMODEL_OSMOTIC : VMODEL_FIXED
+# "start V" field: 6 digits (the paper preset's 1.1³ = 1.3310000000000004 shows as 1.331); a
+# field still showing the value of the model choice / run gives that value exactly
+_fmt_startV(f::Real) = _fmt_num(round(Float64(f); sigdigits=6))
+function _startV_from_ui(ui)
+    t = _text(ui.startV)
+    t == _fmt_startV(ui.V0factor) && return ui.V0factor
+    f = tryparse(Float64, t)
+    (f === nothing || !isfinite(f) || f <= 0) &&
+        throw(ArgumentError("start V: `$t` is not a positive number (a multiple of V(reference))"))
+    return f
+end
+# stretch of a sphere whose volume is `f` × that of the reference
+_lambda_text(f) = (isfinite(f) && f > 0) ? @sprintf("× V(ref) · λ = %.4g", cbrt(f)) : "× V(ref)"
 const PERTURBATION_MENU = [("none", :none), ("random noise", :noise),
                            ("Gaussian bump at (θ0, φ0)", :bump), ("cap around (θ0, φ0)", :cap),
                            ("Legendre P_mode(cos θ)", :legendre),
@@ -1018,6 +1046,10 @@ function _build_setup_panel!(v::HydraViewer, pos)
     _slabel(g[r, 3], "V0 growth")
     v0tb = _stextbox(g[r, 4], _fmt_num(s.V0grad); validator=Float64)
     r = nextrow()
+    _slabel(g[r, 1], "start V")
+    svtb = _stextbox(g[r, 2], _fmt_startV(s.V0factor); validator=Float64)
+    lamlabel = _slabel(g[r, 3:4], _lambda_text(s.V0factor))
+    r = nextrow()
     _slabel(g[r, 1], "integrator")
     imenu = _smenu(g[r, 2], _integrator_options(o0), string(o0.integrator); width=SETUP_FIELD_W)
     _slabel(g[r, 3], "adaptive")
@@ -1031,6 +1063,8 @@ function _build_setup_panel!(v::HydraViewer, pos)
     _slabel(g[r, 1], "ψ source")
     smenu = _smenu(g[r, 2], _source_options(o0), paper0 ? "n/a" : string(o0.source);
                    width=SETUP_FIELD_W)
+    _slabel(g[r, 3], "V(t)")
+    vmmenu = _smenu(g[r, 4], _vmodel_options(o0), _vmodel_label(o0); width=SETUP_FIELD_W)
     r = nextrow()
     bstart = _sbutton(g[r, 1:2], "Start new run")
     breset = _sbutton(g[r, 3:4], "Reset")
@@ -1069,14 +1103,33 @@ function _build_setup_panel!(v::HydraViewer, pos)
     colgap!(g, 6)
     rowgap!(g, 5)
     ui = _SetupUI(modmenu, mmenu, mpath, plabel, pmenu, ftb, pname, bsave, dttb, v0tb, imenu, ad,
-                  nmenu, vmenu, smenu, bstart, breset, blevel, bamp, bkind, btheta, bphi, bwidth,
-                  bmode, buse, cg, Pair{Symbol,String}[], Textbox[], Any[], bapply, o0, s.params,
-                  s.V0factor, "", "", false)
+                  nmenu, vmenu, smenu, vmmenu, svtb, lamlabel, bstart, breset, blevel, bamp, bkind,
+                  btheta, bphi, bwidth, bmode, buse, cg, Pair{Symbol,String}[], Textbox[], Any[],
+                  bapply, o0, s.params, s.V0factor, "", "", false)
     v.sui = ui
     _build_consts!(v, _const_fields(o0), s.params)
     on(modmenu.selection) do name
         (name === nothing || ui.updating) && return
         _try(() -> _choose_model!(v, name), v, "model")
+    end
+    on(vmmenu.selection) do name
+        (name === nothing || ui.updating) && return
+        _try(() -> _choose_vmodel!(v, name), v, "V(t)")
+    end
+    on(svtb.displayed_string) do _
+        ui.updating && return
+        f = tryparse(Float64, _text(svtb))
+        ui.lambda.text[] = _lambda_text(something(f, NaN))
+        # the paper model's automatic start φ follows the stretch (a typed formula is kept)
+        if f !== nothing && isfinite(f) && f > 0 && ui.mopts.model === :paper &&
+           !isempty(ui.auto_formula) && _text(ui.formula) == ui.auto_formula
+            p = try
+                _consts_from_ui(v, ui.base)          # κ, α of the panel …
+            catch
+                ui.base                              # … unless a field is being edited
+            end
+            _set_auto_formula!(v, p, f)
+        end
     end
     on(bsave.clicks) do _
         _try(v, "save formula") do
@@ -1227,6 +1280,7 @@ function _set_panel_model!(v::HydraViewer, o::Options, p::Params; integrator=not
         ui.model.i_selected[] == k || (ui.model.i_selected[] = k)
         _set_options!(ui.integrator, _integrator_options(o), integrator)
         _set_options!(ui.source, _source_options(o), paper ? "n/a" : string(o.source))
+        _set_options!(ui.vmodel, _vmodel_options(o), _vmodel_label(o))
     finally
         ui.updating = false
     end
@@ -1244,11 +1298,8 @@ function _adjust_formula!(v::HydraViewer, paper::Bool, p::Params, V0factor::Floa
     f = _text(ui.formula)
     if paper
         _is_builtin_text(f) || return
-        φs = round(paper_uniform_phi(p, cbrt(V0factor)); sigdigits=3)
         ui.saved_formula = f
-        ui.auto_formula = "$(φs) + 0.005*rand()"
-        ui.psi_menu.i_selected[] = 0
-        Makie.unsafe_set!(ui.formula, ui.auto_formula)
+        _set_auto_formula!(v, p, V0factor)
     elseif !isempty(ui.auto_formula) && f == ui.auto_formula
         f0 = ui.saved_formula
         k = findfirst(o -> o[2] == f0, ui.psi_menu.options[])
@@ -1259,12 +1310,52 @@ function _adjust_formula!(v::HydraViewer, paper::Bool, p::Params, V0factor::Floa
     return
 end
 
+# Formula field: the steady φ of a sphere with `V0factor` × the reference volume plus noise.
+function _set_auto_formula!(v::HydraViewer, p::Params, V0factor::Float64)
+    ui = v.sui
+    φs = round(paper_uniform_phi(p, cbrt(V0factor)); sigdigits=3)
+    ui.auto_formula = "$(φs) + 0.005*rand()"
+    ui.psi_menu.i_selected[] = 0
+    Makie.unsafe_set!(ui.formula, ui.auto_formula)
+    return
+end
+
+# "start V" field (and its λ label) showing `f` (sends nothing)
+function _show_startV!(v::HydraViewer, f::Float64)
+    ui = v.sui
+    was = ui.updating
+    ui.updating = true
+    try
+        Makie.unsafe_set!(ui.startV, _fmt_startV(f))
+    finally
+        ui.updating = was
+    end
+    ui.lambda.text[] = _lambda_text(f)
+    return
+end
+
+# "V(t)" menu: osmotic swelling (the paper preset's `volume_model = :auto`) or a prescribed
+# target volume (`:schedule`) for the next run.
+function _choose_vmodel!(v::HydraViewer, name::AbstractString)
+    ui = v.sui
+    o = ui.mopts
+    vm = name == VMODEL_OSMOTIC ? :auto : :schedule
+    o.volume_model === vm && return
+    ui.mopts = Options(o; volume_model=vm)
+    _message!(v, vm === :auto ?
+        "V(t) osmotic: swelling with rupture from start V, for \"Start new run\"" :
+        "V(t) fixed V0: target volume = start V (V0 growth > 0: sawtooth, run panel: V0 slider), " *
+        "no osmosis, no rupture, for \"Start new run\"")
+    return
+end
+
 # Model menu: the preset's constants, V0 growth, model options and start volume for the next run.
 function _choose_model!(v::HydraViewer, name::AbstractString)
     ui = v.sui
     pre = MODEL_PRESETS[name]
     ui.base = pre.params
     ui.V0factor = pre.V0factor
+    _show_startV!(v, pre.V0factor)
     _set_panel_model!(v, pre.opts, pre.params)
     Makie.unsafe_set!(ui.V0grad, _fmt_num(pre.V0grad))
     note = ""
@@ -1283,6 +1374,7 @@ function _sync_model_ui!(v::HydraViewer, p::Params)
     s = v.setup
     ui.base = s.params
     ui.V0factor = s.V0factor
+    _show_startV!(v, s.V0factor)
     _set_panel_model!(v, s.opts, p; integrator=string(s.opts.integrator))
     return
 end
@@ -1310,20 +1402,20 @@ function _setup_from_ui(v::HydraViewer)
                    shape=shape)
     return SimSetup(mesh=mesh, psi=psi, dt=_number(ui.dt, "Δt"),
                     V0grad=_number(ui.V0grad, "V0 growth"), params=_consts_from_ui(v, ui.base),
-                    opts=opts, V0factor=ui.V0factor)
+                    opts=opts, V0factor=_startV_from_ui(ui))
 end
 
 # true while a text field or a menu of the setup panel has the keyboard
 function _setup_has_focus(v::HydraViewer)
     ui = v.sui
     ui === nothing && return false
-    for tb in (ui.mesh_path, ui.formula, ui.preset_name, ui.dt, ui.V0grad, ui.b_level, ui.b_amp,
-               ui.b_theta, ui.b_phi, ui.b_width, ui.b_mode)
+    for tb in (ui.mesh_path, ui.formula, ui.preset_name, ui.dt, ui.V0grad, ui.startV, ui.b_level,
+               ui.b_amp, ui.b_theta, ui.b_phi, ui.b_width, ui.b_mode)
         tb.focused[] && return true
     end
     any(tb -> tb.focused[], ui.consts) && return true
     for m in (ui.model, ui.mesh_menu, ui.psi_menu, ui.integrator, ui.newton, ui.volume, ui.source,
-              ui.b_kind)
+              ui.vmodel, ui.b_kind)
         m.is_open[] && return true
     end
     return false
@@ -1373,7 +1465,14 @@ function _volume_labels!(v::HydraViewer)
     ui === nothing && return
     f = ui.V0val / ui.vref
     osc = ui.osc.active[]
-    ui.V0label.text[] = @sprintf("%s V0 = %.4g  (%.2f × start volume)", osc ? "rest" : "constant",
+    if v.runner !== nothing && HydraFast.osmotic(v.runner.state.opts)
+        # osmotic volume: a :volume command sets V once, the swelling goes on from there
+        ui.V0label.text[] = @sprintf("osmotic V: slider sets V = %.4g (%.2f × V(ref)) once",
+                                     ui.V0val, f)
+        ui.ratelabel.text[] = "growth: not used (osmotic V(t))"
+        return
+    end
+    ui.V0label.text[] = @sprintf("%s V0 = %.4g  (%.2f × V(ref))", osc ? "rest" : "constant",
                                  ui.V0val, f)
     g = ui.gval
     cyc = 0.5 / g

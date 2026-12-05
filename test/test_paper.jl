@@ -256,6 +256,18 @@ end
         @test s3.state.V0 ≈ 1.1^3 * total_volume(SignedVolume(), s3.state.mesh, s3.state.mesh.X0)
         @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 2", psi="file",
                                                         opts=Options(model=:paper)))
+        # fixed volume (GUI "V(t) = fixed V0"): V0 stays at V0factor·V(reference), no osmosis
+        # and no rupture even above S_T
+        s4 = build_state(SimSetup(mesh="icosphere 2", psi="0.19", V0factor=1.2^3, dt=0.02,
+                                  params=Params(ST=1e-6),
+                                  opts=Options(model=:paper, volume_model=:schedule)))
+        st4 = s4.state
+        V4 = 1.2^3 * total_volume(SignedVolume(), st4.mesh, st4.mesh.X0)
+        @test st4.V0 ≈ V4 && s4.schedule.V0grad == 0
+        S4 = st4.paper.S
+        simulate(st4, 5, s4.dt; schedule=s4.schedule)
+        @test st4.V0 == st4.V0_solved ≈ V4
+        @test st4.paper.ruptures == 0 && st4.paper.smax > 1e-6 && st4.paper.S == S4
     end
     # snapshots of the legacy model: p and S are NaN-free only where defined
     old = Snapshot(0.0, 0, zeros(3), zeros(1), 1.0, 1.0, StepStats())

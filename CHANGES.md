@@ -184,6 +184,14 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
     window opens (MathTeXEngine is not used from two threads; FreeType calls are locked).
   - Viewer keyword `autorange` now defaults to `nothing` = on for the paper model's φ, off for ψ
     (as before for the legacy models).
+  - Setup panel "V(t)" (paper model): "osmotic" (the preset, `volume_model = :auto`: swelling
+    with rupture) or "fixed V0" (`volume_model = :schedule`: the target volume stays at start V,
+    or follows the sawtooth with V0 growth > 0; no osmosis, no rupture; the run panel's V0
+    slider changes it while running). The legacy models offer "fixed V0" only. Field "start V":
+    start/rest target volume as a multiple of V(reference) (`SimSetup.V0factor`, before set only
+    by the model choice), with the stretch λ = (start V)^(1/3) next to it; the paper model's
+    automatic start φ follows it. The run panel's V0 labels say "× V(ref)" (was "× start
+    volume", the same number) and, for an osmotic run, that the slider sets V once.
 
 ## Model choice: collaborator's version and the paper model (additions; defaults unchanged)
 

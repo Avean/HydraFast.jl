@@ -586,7 +586,17 @@ paper run with nodal colours): model menu, per-model constant fields, nodal φ c
 in the overlay, equations row and "Equations PDF" button. The first opening of the equations
 panel freezes the window for ~3–5 s (Makie compiles its LaTeX text plot on the main thread; the
 MathTeXEngine part, ~10 s, is warmed up on a worker thread when the window opens). The V0 slider
-of the run panel still sends `:volume`, which has no effect on an osmotic paper run.
+of the run panel sends `:volume`, which in an osmotic paper run sets V once (measured: V/V(ref)
+1.331 → 1.6, the next step ruptured back to 1.331); its label says so.
+
+GUI "V(t)" switch (paper model: osmotic / fixed V0 = `volume_model = :schedule`) and "start V"
+field (V0factor, λ shown): verified with a probe driving the viewer (`verify_gui3/probe_vmodel.jl`
+in the session scratch, ALL OK): menus per model, exact preset V0factor (1.1³) while the field
+is unchanged, start φ follows λ, fixed run at λ = 1.2 / κ = 2 / D = 0.03 / Emin = 0.02 on
+icosphere(3) keeps V0 = 1.728·V(ref) without ruptures (φ 0.11–0.59 at t ≈ 14, a head forming),
+equations without osmosis, run-panel slider changes the fixed V0, Reset keeps the volume model,
+back to osmotic swells (V/V(ref) 1.39 after ~1 time unit). Test: `build_state` of a fixed-volume
+paper setup keeps V0 and has no rupture even with S_T = 1e-6.
 
 ## Needs manual check on the user's PC
 
@@ -609,6 +619,10 @@ of the run panel still sends `:volume`, which has no effect on an osmotic paper 
   constant fields of each model fit the panel, the formulas are legible (also on HiDPI), the
   ~3–5 s freeze on the first opening of the equations row is acceptable, the PDF opens in the
   system viewer.
+- "V(t)" and "start V" (setup panel) by hand: paper model, V(t) "fixed V0", start V 1.728
+  (λ = 1.2), D = 0.03, Emin = 0.02, icosphere 4, adaptive on, "Start new run": a stationary head
+  should form (headless scans: P ≈ 0.74, max r / mean r ≈ 1.33, stationary from t ≈ 20); with
+  Emin = 0 the spike grows until the solver stops.
 
 ## Open questions for the user
 

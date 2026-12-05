@@ -158,17 +158,20 @@ Everything can be changed in the window:
 
 - **New run** (left): mesh (icospheres, the `.off`/`.jld2` files of `$HYDRA_REPO/meshes`,
   `$HYDRA_REPO/data` and `out/`, or a typed path), initial ψ (built-in, saved formula, ψ stored
-  in the file, or any formula), Δt, V0 growth, integrator, adaptive Δt, Newton variant, volume
-  and source model. "Start new run" builds the state in the background and switches over;
-  "Reset" restarts the current run from its first snapshot (with the constants in the panel).
+  in the file, or any formula), Δt, V0 growth, start V (start volume as a multiple of the
+  reference volume, with the stretch λ), integrator, adaptive Δt, Newton variant, volume and
+  source model, and V(t) for the paper model: "osmotic" (swelling with rupture) or "fixed V0"
+  (the sphere kept at start V, no osmosis or rupture). "Start new run" builds the state in the
+  background and switches over; "Reset" restarts the current run from its first snapshot (with
+  the constants in the panel).
 - **Initial ψ: level + perturbation**: constant level plus noise, a Gaussian bump or a cap at
   (θ0, φ0), or a Legendre / azimuthal mode, with amplitude; "→ formula" writes the formula, which
   "Save formula" can store under a name (`examples/initial_conditions.txt`).
 - **Model constants** η, κ0, κ1, σ0, α, β: used by new runs; "Apply to the running simulation"
   changes them from the next step on.
-- **Target volume V0** (right): constant V0 (slider, as a multiple of the start volume) or the
-  oscillating sawtooth (grow by `V0grad·Δt` per step, back to the rest value after +0.5), while
-  the simulation runs.
+- **Target volume V0** (right): constant V0 (slider, as a multiple of the reference volume) or
+  the oscillating sawtooth (grow by `V0grad·Δt` per step, back to the rest value after +0.5),
+  while the simulation runs (an osmotic paper run: the slider sets V once).
 - **Shape** (right): "spherical" keeps the shape a sphere (nodes on |x| = R) from the next step
   on; off lets it deform freely again. New runs and Reset use this setting.
 - 3D axes with ticks (`A`) and the size of the shape in the overlay.
