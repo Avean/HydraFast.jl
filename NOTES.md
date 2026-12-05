@@ -415,6 +415,52 @@ Cost: icosphere 3, T = 50 (2500 Euler steps): 3–8 s per run; icosphere 4: 30�
 icosphere 5 (1 thread each, 6 runs in parallel): 75–114 ms per step while a pattern forms,
 24.5 ms when nothing changes; the viewer-path run alone 50 ms per step (T = 40 in 101 s).
 
+### No pumping: stretch, reference size, two heads
+
+Constant V0 = c·V(reference) (c = stretch), reference sphere of radius R0, uniform ψ + noise
+as above, T = 60 (`stretch_scan.jl`, `two_heads.jl`, `gallery.jl`; figures
+`gallery_stretch_default.png`, `gallery_nonpolar.png`, `gallery_two_heads.png`).
+
+9. Default sphere (R0 = 1, default constants, legacy source), only stretched: a head forms
+   once c is large enough — icosphere 3: c = 2.5–4 (c = 5: ψ = 1 everywhere); icosphere 4:
+   c ≥ 4 (c = 5: a network along the edges of the icosahedral tiling, see 11; c = 8: head on
+   54 % of the area); icosphere 5: c ≥ 8 (c = 7: none); IC_Even81: already at the default
+   c = 1.5 (mesh template, item 4). Density source σ0 = 0.8: c = 1.75–2.0 on any mesh.
+10. What the reference size does: X → R0·X leaves the strains of x/R0 unchanged, A0 → R0²·A0,
+    V → R0³·V, so E = R0²·[Σ κ A0' f + (η R0⁴)/2·(V0' − V')²]. The reference size acts only
+    through η_eff = η·R0⁴ (the volume is held more tightly) and, for the legacy source
+    (energy per triangle ∝ its area), σ0_eff = σ0·R0²; the density source does not change.
+    The stretch c is independent of R0. Checked: R0 = 2 legacy vs R0 = 1 with σ0·4, η·16:
+    max |Δψ| = 8e-8; R0 = 3 density vs η·81: x/R0 equal to 4e-13.
+11. Scan R0 ∈ {1, 1.5, 2, 3, 4, 6} × c ∈ {1.05 … 5}, icosphere 3: head window in c
+    | R0 | 1 | 1.5 | 2 | 3 | 4 | 6 |
+    |---|---|---|---|---|---|---|
+    | density σ0 = 0.195·R0² (legacy strength, no area weighting) | 2.5–4 | 2–2.5 | 1.75–2 | 1.5–1.75 | 1.3–1.5 | 1.2–1.3 |
+
+    Always exactly one head (0.23–0.55 of the area, growing with c); below the window uniform
+    low ψ, above it a large patch or ψ = 1 everywhere. With the legacy source itself the windows
+    are the same, but for R0 ≥ 1.5 many runs end in a network along the edges of the
+    icosahedral tiling instead of a head: the legacy source weights the slightly different
+    face areas of the icosphere, and a stronger effective source turns that into a template.
+    Weak volume coupling does not help: density σ0 = 0.8, R0 = 1, η = 10: a head only at c = 3;
+    η = 1 and 0.1: no head at any c — the whole surface jumps from low ψ to ψ = 1. The
+    competition through the common pressure is what selects one head.
+12. Two heads never formed from noise (all runs above and in items 1–8). Seeded: two ψ = 1
+    caps of 30° half-angle on ψ = 0.05 (density σ0 = 0.8, c = 1.75, T = 200–300):
+    - opposite (180°), equal: both persist (areas 0.13/0.12 at t = 200), also with noise 0.05,
+      on icosphere 4 (c = 1.75 and 2) and for the R0 = 4 equivalent (σ0 3.125, η 25 600,
+      c = 1.3–1.4; at c = 1.5 they join into one non-polar region);
+    - opposite, 30° and 29°: both persist (0.14/0.12 at t = 300); 30° and 28°: the smaller one
+      vanishes by t ≈ 89 (also with noise); 27°: by t ≈ 29; 25°: by t ≈ 19;
+    - 150° apart: both until t ≈ 120, one at t = 200; 120°: one at once.
+    So a two-head state exists and is stable, but only for heads on opposite sides with nearly
+    equal size; from noise the first head always wins.
+    Why size does not give more heads: the model has no length scale (no ψ diffusion, no bending
+    stiffness), so a head covers a fixed fraction of the surface, whatever the reference size;
+    a larger reference sphere only tightens the volume coupling. A size-dependent number of
+    heads would need a length scale, e.g. ψ diffusion D (spot size ∝ √(D/α)) — a model
+    change, not done.
+
 ## Needs manual check on the user's PC
 
 - GUI viewer (`julia --project=examples -t 7,1 examples/live_viewer.jl 5`): look and layout of the

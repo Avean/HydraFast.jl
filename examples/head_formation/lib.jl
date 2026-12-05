@@ -8,8 +8,12 @@
 #   noise_and_mesh.jl     formation time vs noise amplitude; mesh template on IC_Even81
 #   big_mesh.jl           one run on icosphere 5 (10 242 nodes), saved to out/head_formation
 #   gui_recipe.jl         the viewer's setup path (SimSetup → build_state) on icosphere 5
+#   stretch_scan.jl       no pumping: reference radius R0 × stretch c = V0/V(reference), head count
+#   two_heads.jl          two seeded ψ caps: do both survive?
+#   heads.jl              head counting / classification (used by the three scripts above and below)
 #   render.jl             snapshot strip + P(t) and V0(t) as PNG (GLMakie, --project=examples),
 #                         for a case (runs it) or for a saved run
+#   gallery.jl            final states of several runs side by side (GLMakie, --project=examples)
 using HydraFast, LinearAlgebra, Printf, Random, Statistics
 
 const HF = HydraFast
