@@ -1,0 +1,182 @@
+% The equations simulated by HydraFast.jl, one section per model of the GUI's model choice
+% (MODEL_PRESETS in src/models.jl). Build: pdflatex equations.tex (twice).
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage[colorlinks=true,linkcolor=blue,urlcolor=blue]{hyperref}
+
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\Vol}{\operatorname{Vol}}
+\newcommand{\argmin}{\operatorname*{argmin}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\lbl}[1]{\tag*{\small #1}}
+
+\title{HydraFast.jl --- the simulated equations}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent HydraFast offers three models (GUI: \emph{model} menu of the setup panel; scripts:
+\code{MODEL\_PRESETS} in \code{src/models.jl}):
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+name & source & switch \\
+\midrule
+\code{repo} & reference repository (default) & \code{Options()} \\
+\code{collaborator} & collaborator's \code{Hydra\_General} & \code{Options(source=:density, v0\_first=true)} \\
+\code{paper} & manuscript, Supplementary Text & \code{Options(model=:paper)} \\
+\bottomrule
+\end{tabular}
+\end{center}
+All quantities are nondimensional. Section~\ref{sec:solver} describes how each time step is
+solved; it does not change the equations.
+
+\section{Common geometry}
+The surface is a closed triangulated sphere with nodes $x_i\in\mathbb R^3$, $i=1,\dots,N$, and
+faces $k=1,\dots,M$. The reference configuration $X^0$ (the initial mesh) gives for every face
+its area $A^0_k$ and the inverse metric $g_{0,k}^{-1}$ of its edge vectors in a local 2D frame.
+With the metric $g_k(x)$ of the deformed edge vectors the Green strain of face $k$ is
+\begin{equation}
+  G_k = \varepsilon_k = \tfrac12\left(g_k\,g_{0,k}^{-1} - I\right) \in \mathbb R^{2\times 2},
+\end{equation}
+constant on each face (linear elements). The enclosed volume is
+$V(x)=\sum_k \det(x_{k_1},x_{k_2},x_{k_3})/6$ over consistently oriented faces
+(\code{volume\_formula=:legacy\_abs}: $\sum_k|\det|/6$, the reference formula; identical for
+star-shaped surfaces).
+
+\section{Model \code{repo} (\code{Hydra\_General}, default)}\label{sec:repo}
+Unknowns: positions $x_i$ and one morphogen value $\psi_k$ per face.
+\begin{align}
+  W_k(x) &= A^0_k\left[\tr(G_k^2) + (\tr G_k)^2\right] \lbl{strain energy} \\
+  \kappa(\psi) &= \kappa_1\,e^{-\beta\psi} + \kappa_0 \lbl{stiffness} \\
+  E(x;\psi,V_0) &= \sum_k \kappa(\psi_k)\,W_k(x) + \frac\eta2\,\bigl(V_0 - V(x)\bigr)^2 \lbl{energy} \\
+  x &= \argmin_x E(x;\psi,V_0) \lbl{quasi-static shape} \\
+  \dot\psi_k &= \sigma_0\,W_k(x) - \alpha\,\psi_k,\qquad \psi_k\in[0,1] \lbl{morphogen (clamped)} \\
+  V_0 &\leftarrow \begin{cases} V_{rest} & V_0 > V_{thr} \\ V_0 + \Delta t\,\dot V_0 & \text{otherwise}\end{cases}
+    \lbl{target volume (sawtooth)}
+\end{align}
+The strain energy is St.\,Venant--Kirchhoff with Lam\'e constants $\lambda=2\mu$ (2D Poisson
+ratio $\nu=\tfrac12$).
+with $V_{rest}=1.5\,V(X^0)$, $V_{thr}=V_{rest}+0.5$ and $\dot V_0$ the pumping rate
+($0$: constant volume). The source is the face energy $W_k$, not an energy density, and there is
+no diffusion of $\psi$.
+
+\paragraph{Time step (reference: explicit Euler, \code{integrator=:euler}).}
+\begin{align*}
+  \psi^{n+1} &= \operatorname{clamp}_{[0,1]}\!\left(\psi^n + \Delta t\,\bigl(\sigma_0 W(x^n) - \alpha\psi^n\bigr)\right), \\
+  x^{n+1} &= \argmin_x E(x;\psi^{n+1},V_0^n), \qquad V_0^{n+1}\ \text{by the sawtooth.}
+\end{align*}
+Constants: $\eta=100$, $\kappa_0=5$, $\kappa_1=50$, $\sigma_0=20$, $\alpha=1$, $\beta=5$, $\Delta t=0.02$.
+
+\section{Model \code{collaborator}}\label{sec:collab}
+The collaborator's \code{Hydra\_General} (\code{hydra\_3d\_main.jl}) has the equations of
+Section~\ref{sec:repo} with three changes:
+\begin{align}
+  \dot\psi_k &= \sigma_0\,\frac{W_k(x)}{A^0_k} - \alpha\,\psi_k \lbl{source = energy density, \code{source=:density}} \\
+  V_0^{n+1} &= V_0^n + \Delta t\,\dot V_0, \quad x^{n+1} = \argmin_x E(x;\psi^{n+1},V_0^{n+1})
+    \lbl{$V_0$ first, \code{v0\_first=true}}
+\end{align}
+and the constants $\eta=1000$, $\kappa_1=150$, $\sigma_0=50$ ($\kappa_0=5$, $\alpha=1$,
+$\beta=5$), start volume $V_0=V(X^0)$, pumping $\dot V_0=1$, reference volume formula
+$\sum_k|\det|/6$. Not reproduced: its adaptive mesh refinement (a face with area $>0.2$ is split
+at its centroid, the three children inherit $\psi$).
+
+\section{Model \code{paper} (Supplementary Text)}\label{sec:paper}
+Unknowns: positions $x_i$, one morphogen value $\varphi_i$ per \emph{node} (piecewise linear,
+P1), the target volume $V(t)$ and the osmolyte content $S(t)$. Equation numbers [\dots] are those
+of the Supplementary Text.
+\begin{align}
+  \dot\varphi &= \kappa\,\tr(\varepsilon^2) - \alpha\,\varphi + D\,\Delta_{S_0}\varphi \,(+\,w_0)
+    \lbl{morphogen [7]} \\
+  E(\varphi) &= E_0\,e^{-\beta\varphi}\,(+\,E_{min}) \lbl{stiffness} \\
+  E_{el}(x;\varphi) &= \sum_k A^0_k\,\frac{\bar E_k}{2}\,\tr(\varepsilon_k^2),\quad
+    \bar E_k = \frac13\sum_{i\in k} E(\varphi_i) \lbl{membrane energy [13]} \\
+  x &= \argmin_x\ E_{el}(x;\varphi) + \frac{\eta}{2}\,\bigl(V-\Vol(x)\bigr)^2 \lbl{shape [14], [15]} \\
+  \dot S &= u\,A^0,\quad p_{osm} = \Pi\,\Bigl(\frac{S}{V}-1\Bigr),\quad
+    \dot V = \gamma\,\bigl(p_{osm}-p\bigr)\,A(t) \lbl{osmosis [8]--[10]} \\
+  p &= \eta\,\bigl(V-\Vol(x)\bigr) \lbl{pressure} \\
+  \max_k \bar E_k\,\|\varepsilon_k\| &\ge S_T \ \Rightarrow\ V,\,S \leftarrow V_{reset} \lbl{rupture}
+\end{align}
+$\eta=1/\epsilon$ is the penalty of [14], $A^0$ the reference area, $A(t)$ the current area, $\|\varepsilon\|$ the largest absolute
+principal strain, $V_{reset}$ the initial volume. Note the energy: no $(\tr\varepsilon)^2$
+term ($\nu=0$), and the stiffness multiplies $\tfrac12\tr\varepsilon^2$; the source has no
+factor $A^0_k$ (an energy density).
+
+\paragraph{Discretisation.} P1 mass and stiffness matrices on the reference surface ([12], [17]),
+\begin{equation*}
+  M_{ij} = \int_{S_0}\psi_i\psi_j, \qquad L_{ij} = \int_{S_0}\nabla\psi_i\cdot\nabla\psi_j, \qquad
+  b_j(x) = \sum_{k\ni j} \frac{A^0_k}{3}\,\tr(\varepsilon_k^2),
+\end{equation*}
+with hat functions $\psi_i$, $L$ by the cotangent formula and $b$ the load vector of [16]
+(\code{mass=:lumped} replaces $M$ by the diagonal of its row sums).
+
+\paragraph{Time step (the paper's splitting scheme, \code{step\_paper!}).}
+\begin{enumerate}
+  \item osmosis, explicit Euler with $p^n$, $A(x^n)$:
+    $V^{n+1} = V^n + \Delta t\,\gamma(p_{osm}^n-p^n)A^n$, \ $S^{n+1}=S^n+\Delta t\,u A^0$;
+  \item shape: $x^{n+1} = \argmin_x E_{el}(x;\varphi^n) + \frac\eta2(V^{n+1}-\Vol(x))^2$;
+  \item morphogen, implicit Euler [18]:
+    \begin{equation}
+      \Bigl(M\bigl(\tfrac1{\Delta t}+\alpha\bigr) + D\,L\Bigr)\varphi^{n+1}
+      = \frac1{\Delta t}M\varphi^n + \kappa\,b(x^{n+1}) + w_0 M\mathbf 1 ;
+    \end{equation}
+  \item rupture test with $\bar E(\varphi^n)$ and $\varepsilon(x^{n+1})$.
+\end{enumerate}
+\code{volume\_model=:schedule} replaces step 1 by the sawtooth of Section~\ref{sec:repo}.
+Steady state of a sphere stretched uniformly by $\lambda$: $\varphi = \frac{\kappa}{\alpha}\,\frac{(\lambda^2-1)^2}{2} + \frac{w_0}{\alpha}$
+(the paper's initial condition).
+
+\paragraph{Nondimensionalisation and constants.} Lengths in $R_0=130\,\mu$m, stiffness in
+$E_0 h = 440\,\text{Pa}\times 20\,\mu\text{m} = 8800$\,pN/$\mu$m, time in $1/\alpha = 5$\,h.
+\begin{center}\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+constant & value & definition & from \\
+\midrule
+$E_0$, $\alpha$ & $1$, $1$ & units & \\
+$\beta$ & $5$ & stiffness decay with $\varphi$ & as \code{repo} \\
+$D$ & $2.96\cdot10^{-6}$ & $D/(\alpha R_0^2) = 0.01/(0.2\cdot130^2)$ & Table 1 \\
+$\Pi$ & $829$ & $k_BT\,C_{out}R_0/(E_0h)$ & Table 1 \\
+$u$ & $0.0833$ & $U/(\alpha C_{out}R_0)$ & Table 1 \\
+$\gamma$ & $2.34\cdot10^{-4}$ & $\gamma E_0h/(\alpha R_0^2)$ & Table 1 \\
+$\eta$ & $100$ & penalty $1/\epsilon$ & as \code{repo} \\
+$\kappa$ & $2$ & source strength & \textbf{placeholder}, not in Table 1 \\
+$S_T$ & $0.12$ & rupture stress & \textbf{placeholder}, Table 1: $0.0043$ \\
+$E_{min}$, $w_0$ & $0$, $0$ & stiffness floor, Wnt3 production & extensions, off \\
+\bottomrule
+\end{tabular}
+\end{center}
+With $S_T=0.0043$ the stress of the initial stretch alone exceeds the threshold, so the sphere
+would rupture in every step; $\kappa$ is not listed in the paper. Both are open choices.
+
+\paragraph{Interpretations} where the text is not explicit (listed in \code{CHANGES.md}): the
+volume in [14] is the exact volume of $x^{n+1}$ (the paper uses area vectors of step $n$); the
+Laplacian acts on the reference surface $S_0$ ([7]; [17] is printed with $x$); $\|\varepsilon\|$
+is the largest absolute principal strain; the load $b$ uses $x^{n+1}$; the paper's mesh refinement
+(edge splitting) is not implemented.
+
+\section{How each time step is solved}\label{sec:solver}
+The models fix \emph{what} is computed in a step; HydraFast changes only \emph{how}:
+\begin{itemize}
+  \item the shape minimisation is a Newton method with analytic element gradients and Hessians,
+    a sparse Cholesky factorisation (CHOLMOD); \code{newton=:chord} reuses the factorisation
+    while the residual falls fast enough (faster per step); it converges to the same
+    minimiser as the reference's quasi-Newton solver (BFGS, \code{Optim.jl}), to the tolerance
+    \code{gtol};
+  \item the implicit $\varphi$ system of the paper model has a constant matrix for fixed
+    $\Delta t$, so it is factorised once and every step is one forward/back substitution;
+  \item optional, behind \code{Options}: adaptive $\Delta t$ (legacy: TR-BDF2 with an embedded
+    error estimate; paper: the same splitting scheme with $\Delta t$ from the estimate
+    $\mathrm{err}\approx \frac{h^2}{h+h_{prev}}\,\|\dot\varphi^{n+1}-\dot\varphi^{n}\|_\infty$ and
+    likewise for $V$; steps with Newton failure are repeated with $h/2$), the exact volume
+    constraint instead of the penalty (\code{volume=:constraint}) and a spherical shape
+    (\code{shape=:sphere}).
+\end{itemize}
+With the defaults every model is solved with the scheme of its source, so the results agree with
+it to the solver tolerance.
+
+\end{document}
