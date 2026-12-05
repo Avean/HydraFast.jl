@@ -499,6 +499,16 @@ scratchpad, not committed):
   E(φ) = E0·e^{−βφ} → 0 where φ grows: the membrane there loses its stiffness; a floor (Emin =
   0.1) removes it.
 
+Speed (`bench/paper_bench.jl`, `bench/paper_results.md`; i7-9700K, 8 threads, BLAS 1 thread,
+fixed Δt = 0.02): chord Newton 4.9 / 13 / 40 ms per step at 642 / 2562 / 10 242 nodes, full
+Newton 12 / 52 / 248 ms; the φ step 0.03–3 ms of it. Over t ∈ [0, 4] (2562 nodes) the error
+against Δt = 0.00125 halves with Δt (Δt = 0.04: 6e-3 in φ, 6e-4 in V, 2.4 s); adaptive Δt is
+about as efficient (rtol = 1e-4: 4.3e-3, 2.2 s), looser tolerances are slower. Found with this
+benchmark: adaptive runs with rtol ≥ 1e-3 ruptured spuriously (t ≈ 2.5; long steps overshoot the
+stress through the lagged stiffness) — fixed by locating ruptures (step repeated with Δt/4 down
+to 1e-3; test with S_T = 0.121, and rupture time within 0.02 of a fine fixed-step run).
+For comparison, the reference BFGS took 4–17 s per step on 81–160 nodes (legacy model, M1).
+
 Open points (see "Open questions"): κ and S_T values, the norm in the rupture criterion, a
 stiffness floor, mesh refinement; GUI model choice and equation panel (in progress).
 

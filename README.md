@@ -117,7 +117,9 @@ run  = simulate(st, 500, 0.02)                 # the paper's splitting scheme, �
 The paper model keeps the paper's time-stepping scheme; each step is solved with the same
 Newton/CHOLMOD solver as the legacy model, and the φ step is one solve with a factorisation
 computed once. `Options(model=:paper, adaptive=true)` chooses Δt from an error estimate.
-Its constants κ = 2 and S_T = 0.12 are placeholders (see `NOTES.md`).
+Its constants κ = 2 and S_T = 0.12 are placeholders (see `NOTES.md`). Measured on an
+i7-9700K (`bench/paper_results.md`, Δt = 0.02, chord Newton): 13 ms/step at 2562 nodes,
+40 ms/step at 10 242 nodes (full Newton 52 / 248 ms).
 
 ### Performance
 
