@@ -161,6 +161,12 @@ end
     @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", psi="monopol"))
     @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", dt=0.0))
     @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", V0grad=NaN))
+    # sawtooth amplitude: threshold = rest + V0amp (0.5 by default, as the reference)
+    @test r.schedule.V0thresh == r.schedule.V0rest + 0.5
+    ra = build_state(SimSetup(mesh="icosphere 1", V0grad=1.0, V0amp=12.5))
+    @test ra.schedule.V0thresh == ra.schedule.V0rest + 12.5 && ra.schedule.V0grad == 1.0
+    @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", V0amp=0.0))
+    @test_throws ArgumentError build_state(SimSetup(mesh="icosphere 1", V0amp=Inf))
     write(joinpath(dir, "x.txt"), "x")
     @test_throws ArgumentError build_state(SimSetup(mesh=joinpath(dir, "x.txt")))
 end

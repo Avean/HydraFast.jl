@@ -362,7 +362,7 @@ end
 
 """
     SimSetup(; mesh="icosphere 4", psi="monopole", dt=0.02, V0grad=0.0, params=Params(),
-             opts=Options())
+             opts=Options(), V0factor=1.5, V0amp=0.5)
 
 Everything needed to start a simulation, as plain values (what the GUI's setup panel edits).
 
@@ -374,7 +374,9 @@ Everything needed to start a simulation, as plain values (what the GUI's setup p
   `Psivals`; for a run file: continue from its last snapshot — positions, ψ, t and V0).
 - `dt` — time step (initial step with adaptive Δt).
 - `V0grad` — growth rate of the target volume (reference sawtooth: V0 grows by `V0grad·Δt` per
-  step and is reset to its rest value once above rest + 0.5); 0 = constant V0.
+  step and is reset to its rest value once above rest + `V0amp`); 0 = constant V0.
+- `V0amp` — sawtooth amplitude, in volume units: the threshold volume is rest + `V0amp` (0.5 in
+  the reference). Any positive value; used only when `V0grad > 0`.
 - `V0factor` — start (and rest) target volume as a multiple of the reference volume (1.5 in the
   reference; with the paper's osmotic model the initial osmotic volume).
 
@@ -391,11 +393,12 @@ Base.@kwdef struct SimSetup
     params::Params = Params()
     opts::Options = Options()
     V0factor::Float64 = 1.5
+    V0amp::Float64 = 0.5
 end
 
 function Base.show(io::IO, s::SimSetup)
     print(io, "SimSetup(mesh=\"", s.mesh, "\", psi=\"", s.psi, "\", dt=", s.dt, ", V0grad=",
-          s.V0grad, ")")
+          s.V0grad, ", V0amp=", s.V0amp, ")")
 end
 
 # The mesh part of a setup.
@@ -489,8 +492,9 @@ Create the [`SimState`](@ref) (reference configuration and initial ψ), the time
 (`"IC_Even81.jld2: 81 nodes, 158 faces, ψ monopole"`). Throws an `ArgumentError` with a readable
 message for an invalid setup.
 
-The schedule is `VolumeSchedule(state.V0; V0grad=setup.V0grad)`: the rest volume is the start
-volume `1.5·V(reference)`, also for a fresh start on the mesh of a saved run. Only `psi = "file"`
+The schedule is `VolumeSchedule(state.V0; V0grad=setup.V0grad, V0thresh=state.V0 + setup.V0amp)`:
+the rest volume is the start volume `V0factor·V(reference)`, also for a fresh start on the mesh
+of a saved run. Only `psi = "file"`
 with a saved run continues that run: the state is the one after its last step (positions, ψ,
 t, step number and the target volume of the next step, as in an uninterrupted run), and the
 schedule keeps the run's rest and threshold volumes with `setup.V0grad`.
@@ -498,6 +502,8 @@ schedule keeps the run's rest and threshold volumes with `setup.V0grad`.
 function build_state(s::SimSetup)
     (isfinite(s.dt) && s.dt > 0) || throw(ArgumentError("Δt must be a positive number"))
     isfinite(s.V0grad) || throw(ArgumentError("V0 growth must be a finite number"))
+    (isfinite(s.V0amp) && s.V0amp > 0) ||
+        throw(ArgumentError("sawtooth amplitude must be a positive number"))
     (isfinite(s.V0factor) && s.V0factor > 0) ||
         throw(ArgumentError("start volume factor must be a positive number"))
     src = _mesh_source(s.mesh)
@@ -540,7 +546,7 @@ function build_state(s::SimSetup)
         st = SimState(src.mesh, src.X, ψ; params=s.params, opts=s.opts, V0=V0start)
         what = (b === nothing ? "ψ = $psi" : "ψ $b") * (paper ? " (nodal φ, paper model)" : "")
     end
-    sched === nothing && (sched = VolumeSchedule(st.V0; V0grad=s.V0grad))
+    sched === nothing && (sched = VolumeSchedule(st.V0; V0grad=s.V0grad, V0thresh=st.V0 + s.V0amp))
     info = "$(src.label): $(nnodes(src.mesh)) nodes, $(ntris(src.mesh)) faces, $what"
     return (state=st, dt=s.dt, schedule=sched, info=info)
 end

@@ -62,8 +62,9 @@ Unknowns: positions $x_i$ and one morphogen value $\psi_k$ per face.
 \end{align}
 The strain energy is St.\,Venant--Kirchhoff with Lam\'e constants $\lambda=2\mu$ (2D Poisson
 ratio $\nu=\tfrac12$).
-with $V_{rest}=1.5\,V(X^0)$, $V_{thr}=V_{rest}+0.5$ and $\dot V_0$ the pumping rate
-($0$: constant volume). The source is the face energy $W_k$, not an energy density, and there is
+with $V_{rest}=1.5\,V(X^0)$, $V_{thr}=V_{rest}+A$ with the amplitude $A=0.5$ (reference;
+\code{SimSetup(V0amp=...)}, GUI fields ``V0 amp.''\ and ``amplitude'') and $\dot V_0$ the
+pumping rate ($0$: constant volume). The source is the face energy $W_k$, not an energy density, and there is
 no diffusion of $\psi$.
 
 \paragraph{Time step (reference: explicit Euler, \code{integrator=:euler}).}

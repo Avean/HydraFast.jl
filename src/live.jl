@@ -135,8 +135,9 @@ may already apply to those steps):
 - `:volume` — new target-volume schedule (`arg::VolumeSchedule`) from the next step on; the
   target volume is set to `arg.V0rest` at once, so `VolumeSchedule(V0)` holds the volume at `V0`
   and `VolumeSchedule(V0; V0grad=g)` starts a sawtooth from `V0` (see [`next_V0`](@ref)). Only
-  when a running sawtooth gets another growth rate (same rest and threshold volumes, both rates
-  positive) does the target volume carry on from its current value,
+  when a running sawtooth gets another growth rate or threshold (same rest volume, both rates
+  positive) does the target volume carry on from its current value (and return to the rest
+  value at the next step if it is already above the new threshold),
 - `:params` — new model constants (`arg::Params`) from the next step on (the kept factorisation
   is discarded); the history keeps the snapshots, [`live_run`](@ref) reports the constants in
   use when it is called,
@@ -342,9 +343,8 @@ function _handle!(r::LiveRunner, ctl::_LiveControl, cmd::Pair{Symbol,Any})
         old = ctl.sched
         ctl.sched = arg::VolumeSchedule
         @atomic r.schedule = ctl.sched
-        rate_only = old.V0grad > 0 && arg.V0grad > 0 && old.V0rest == arg.V0rest &&
-                    old.V0thresh == arg.V0thresh
-        rate_only || (r.state.V0 = ctl.sched.V0rest)
+        same_saw = old.V0grad > 0 && arg.V0grad > 0 && old.V0rest == arg.V0rest
+        same_saw || (r.state.V0 = ctl.sched.V0rest)
     elseif c === :shape
         r.state.opts = Options(r.state.opts; shape=arg::Symbol)
         invalidate_factorization!(r.state)

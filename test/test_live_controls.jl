@@ -36,6 +36,15 @@ using HydraFast, Test
         sleep(0.01)
     end
     @test latest_snapshot(r).V0 == HydraFast.next_V0(VolumeSchedule(V0; V0grad=10.0), s.V0, 0.02)
+    # another threshold (amplitude) for the running sawtooth: V0 carries on as well
+    s = latest_snapshot(r)
+    big = VolumeSchedule(V0; V0grad=5.0, V0thresh=V0 + 3.0)
+    send_command!(r, :volume, big)
+    send_command!(r, :step, 1)
+    while latest_snapshot(r).step < 13 && time() - t0 < 60
+        sleep(0.01)
+    end
+    @test latest_snapshot(r).V0 == HydraFast.next_V0(big, s.V0, 0.02) == s.V0 + 0.1
     stop_live!(r)
     v0s = [h.V0 for h in live_history(r)[5:end]]
     @test minimum(v0s) ≈ V0 && maximum(v0s) > V0 + 0.3 && maximum(v0s) <= V0 + 0.5 + 0.2 + 1e-12
