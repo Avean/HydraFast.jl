@@ -169,6 +169,21 @@ option that switches it. Defaults reproduce the reference unless stated otherwis
     radius) in the overlay.
   - "spherical" toggle in the run panel: switches `shape = :sphere` on or off while the
     simulation runs (`:shape` command); new runs and Reset use the toggle's setting.
+  - Model menu in the setup panel (`MODEL_PRESETS`: repo, collaborator, paper): fills the
+    constants and V0 growth, and sets the model options and start volume of the next run. The
+    constant fields follow the model (paper: η α β E0 Emin κ D w0 Π u γ ST Vreset); the
+    integrator menu offers Euler only for the paper model and the collaborator's V0-first
+    order. With the paper model a built-in initial condition in the formula field is replaced
+    by the steady φ of the start stretch plus 0.005·rand() (a typed formula is kept).
+  - Paper model display: φ per node coloured smoothly over each face, auto colour range on,
+    colour bar "φ", overlay with p and S. Reset of a paper run restarts from the first snapshot
+    with its volume and solute content (bitwise the same trajectory, tested in the probe).
+  - "Equations" (run panel): a row below the 3D view with the equations and constants of the
+    running model (`show_equations!`); "Equations PDF" opens `docs/equations.pdf` in the
+    system viewer (`open_equations_pdf`). LaTeX is compiled once on a worker thread after the
+    window opens (MathTeXEngine is not used from two threads; FreeType calls are locked).
+  - Viewer keyword `autorange` now defaults to `nothing` = on for the paper model's φ, off for ψ
+    (as before for the legacy models).
 
 ## Model choice: collaborator's version and the paper model (additions; defaults unchanged)
 

@@ -499,6 +499,62 @@ scratchpad, not committed):
   E(φ) = E0·e^{−βφ} → 0 where φ grows: the membrane there loses its stiffness; a floor (Emin =
   0.1) removes it.
 
+### Paper model: search for stable constants (scans, `examples/paper_scan.jl`)
+
+Set-up of every run: icosphere(3) (642 nodes), start stretch λ = 1.1 with V0 = λ³·V(ref), φ0 =
+steady φ of the stretch ·(1 + 0.02·(rand − 0.5)), osmotic volume with rupture, adaptive Δt
+(rtol 1e-3, atol 1e-4, Δt ≤ 0.1), chord Newton. Only βκ/α matters for φ/φs, so α = β = 1 fixed
+and κ (`kp`), D, Emin and S_T varied; S_T is given as a multiple sT of the stress of the start
+stretch σ0 = E(φs)·(λ² − 1)/2 (S_T below σ0 ruptures in every step). Classes: "head" = φ
+concentrated at one pole (polarity P = |Σ(φ − φmin)·n| / Σ(φ − φmin) > 0.2) with
+(φmax − φmin)/mean φ > 0.1; "uniform" otherwise; "rupture every step" = ruptures in more than
+20 % of the steps (the stress in the head stays above S_T after the volume reset).
+
+- Scan 1 (72 runs, t ≤ 30; κ 0.5/1/2, D 3e-6/1e-3/1e-2/0.1, Emin 0/0.05, sT 1.2/1.5/∞):
+  with the paper's E(φ) (Emin = 0) no run is both patterned and bounded — without rupture
+  every run ends in the balloon/Newton failure (t ≈ 7–13), with rupture the sphere swells and
+  ruptures periodically and stays uniform. Emin = 0.05 without rupture: a head, but V grows 6×.
+  D ≥ 0.01 smooths φ out (no pattern).
+- Scan 2 (81 runs, t ≤ 60; κ 1.5/2/3, D 3e-4/1e-3/3e-3, Emin 0.02/0.05/0.1, sT 1.3/1.5/2):
+  52 uniform, 19 rupture every step, 10 head. sT ≤ 1.5 mostly uniform with frequent ruptures
+  (period 1.7–2.7); Emin = 0.1 no pattern; a head with bounded shape and recurring ruptures:
+
+  | κ | D | Emin | sT | ruptures by t = 60 | P | max r / mean r | note |
+  |---|---|---|---|---|---|---|---|
+  | 2 | 3e-3 | 0.02 | 2 | 14 | 0.90 | 1.62 | interval ~3 |
+  | 3 | 3e-3 | 0.02 | 2 | 12 | 0.87 | 1.58 | interval ~3.5 |
+  | 1.5 | 3e-4 | 0.05 | 2 | 18 | 0.85 | 1.44 | φmax saturates (2.7 → 2.6) |
+  | 2 | 1e-3 | 0.05 | 2 | 21 | 0.91 | 1.42 | |
+  | 3 | 3e-3 | 0.02 | 1.5 | 27 | 0.90 | 1.51 | |
+
+  In most head runs the interval between ruptures shrinks with time (φ in the head keeps
+  growing, the head gets softer); next to these settings lie runs that switch to rupture in
+  every step, so the regime is narrow.
+- Confirmation (`confirm`, t ≤ 100): on icosphere(3) with another noise seed the four best
+  settings are limit cycles — κ = 2, D = 3e-3, Emin = 0.02: head (P = 0.91) and a rupture every
+  2.8 ± 0.1; κ = 3: every 3.8 ± 0.1; the Emin = 0.05 settings every 1.1–1.5 with a head that
+  weakens and returns. On icosphere(4) (2562 nodes, seed 1) the same constants behave
+  differently: Emin = 0.05 stays uniform (φ grows uniformly to ~20, one rupture), Emin = 0.02
+  gives a head that comes and goes with ruptures every ~30. Not mesh-converged: √(D/α) =
+  0.02–0.05 is below the edge length (0.15 at level 3, 0.075 at level 4), so the mesh sets the
+  pattern's scale.
+- Resolved diffusion (`resolved`, t ≤ 60; κ 4/8/16, D 0.01/0.03, Emin 0.02/0.05, sT 2, levels 3
+  and 4): a transient pattern at t ≈ 10, then φ evens out and grows uniformly (to 15–120, with
+  ruptures every ~17 for Emin = 0.05); levels 3 and 4 agree for these uniform runs (φmax 17.2 vs
+  17.1, rupture interval 16.7 vs 16.8). A lasting pattern remains only on level 3 with D = 0.01
+  and Emin = 0.02 (κ = 16: head-like, P = 0.5, ruptures every 5.1), and it is gone on level 4.
+- Finest mesh (`fine`, icosphere(5), 10 242 nodes, t ≤ 60, 4–6 min per run with 3 runs in
+  parallel on the i7-9700K): κ = 4, D = 0.01, Emin = 0.02 agrees with level 4 (transient head
+  at t = 10 with P 0.46 vs 0.47, then uniform, φmax 51.9 vs 52); κ = 16, D = 0.01 and the best
+  level-3 setting κ = 2, D = 3e-3 likewise: a head at t ≈ 10 (P = 0.61 for κ = 2), uniform from
+  t ≈ 20–30 on.
+- Conclusion: with a stiffness floor the paper model is bounded, but on a fine enough mesh no
+  tested setting keeps a head; the head is transient (t ≈ 10–20) and the long-time state is
+  uniform swelling with occasional ruptures. The lasting heads with periodic ruptures on
+  icosphere(3) are a coarse-mesh effect. Without the floor (the paper's E(φ)) the head balloons
+  until the solver fails. Not explored: α, β, E0, Π, u, γ, V_reset, the start stretch, and the
+  interpretations listed in CHANGES.md (rupture norm, Laplacian on S0, volume penalty).
+
 Speed (`bench/paper_bench.jl`, `bench/paper_results.md`; i7-9700K, 8 threads, BLAS 1 thread,
 fixed Δt = 0.02): chord Newton 4.9 / 13 / 40 ms per step at 642 / 2562 / 10 242 nodes, full
 Newton 12 / 52 / 248 ms; the φ step 0.03–3 ms of it. Over t ∈ [0, 4] (2562 nodes) the error
@@ -510,7 +566,16 @@ to 1e-3; test with S_T = 0.121, and rupture time within 0.02 of a fine fixed-ste
 For comparison, the reference BFGS took 4–17 s per step on 81–160 nodes (legacy model, M1).
 
 Open points (see "Open questions"): κ and S_T values, the norm in the rupture criterion, a
-stiffness floor, mesh refinement; GUI model choice and equation panel (in progress).
+stiffness floor, mesh refinement.
+
+GUI (`ext/HydraFastGLMakieExt.jl`, done by a subagent in its own worktree, verified
+independently with a probe that drives the viewer: all three models selected through the menu,
+new run, Apply, Reset bitwise, equations panel open/close, missing-PDF message, replay of a
+paper run with nodal colours): model menu, per-model constant fields, nodal φ colouring, p and S
+in the overlay, equations row and "Equations PDF" button. The first opening of the equations
+panel freezes the window for ~3–5 s (Makie compiles its LaTeX text plot on the main thread; the
+MathTeXEngine part, ~10 s, is warmed up on a worker thread when the window opens). The V0 slider
+of the run panel still sends `:volume`, which has no effect on an osmotic paper run.
 
 ## Needs manual check on the user's PC
 
@@ -529,6 +594,10 @@ stiffness floor, mesh refinement; GUI model choice and equation panel (in progre
 - Head on the large mesh in the viewer: setup panel mesh "icosphere 5", ψ formula
   `0.05 + 0.01*rand()`, ψ source "density", σ0 = 1.6, "Start new run"; one head should appear
   around t ≈ 25–30 (headless through the same setup path: t ≈ 27).
+- Model menu and equations (setup panel "model", run panel "Equations" / "Equations PDF"): the
+  constant fields of each model fit the panel, the formulas are legible (also on HiDPI), the
+  ~3–5 s freeze on the first opening of the equations row is acceptable, the PDF opens in the
+  system viewer.
 
 ## Open questions for the user
 
@@ -536,7 +605,10 @@ stiffness floor, mesh refinement; GUI model choice and equation panel (in progre
   below the stress of the initial stretch (nondimensional 0.0043): which values were used for the
   manuscript's figures? Placeholders κ = 2, S_T = 0.12. Which norm is ‖ε‖ in the rupture
   criterion (now the largest absolute principal strain)? Should E(φ) have a floor (`Emin`)?
-  Without one the soft spot balloons until the solver fails.
+  Without one the soft spot balloons until the solver fails. The scans ("Paper model: search
+  for stable constants") found no mesh-converged constants with a lasting head: should the
+  paper preset switch to a bounded set (e.g. Emin = 0.02, S_T = 2σ0, κ = 2, D = 3e-3, a head
+  with periodic ruptures on icosphere(3) only)?
 - Mesh refinement of the paper (edge splitting) and of the collaborator's code (centroid
   splitting): implement, and which one?
 
