@@ -29,6 +29,18 @@ const GRIDS = Dict(
     "resolved" => (T=60.0, cases=vec([(kp=kp, D=D, Emin=Emin, sT=2.0, level=l, seed=1)
                                       for kp in (4.0, 8.0, 16.0), D in (0.01, 0.03),
                                           Emin in (0.02, 0.05), l in (3, 4)])),
+    # constant stretch (no osmosis, no rupture), resolved diffusion: does the head settle?
+    # κ chosen so that β·φs = β·κ·tr ε²(λ)/α ≈ 0.5, 1, 2, 4 at both stretches
+    "fixed" => (T=60.0, cases=vec([(kp=kp, D=0.03, Emin=Emin, sT=Inf, lam=lam, fixed=true,
+                                    level=l, seed=1)
+                                   for (lam, kp) in ((1.1, 4.5), (1.1, 9.0), (1.1, 18.0),
+                                                     (1.1, 36.0), (1.2, 1.0), (1.2, 2.0),
+                                                     (1.2, 4.0), (1.2, 8.0)),
+                                       Emin in (0.0, 0.02), l in (3, 4)])),
+    "fixed_fine" => (T=60.0, cases=[(kp=9.0, D=0.03, Emin=0.02, sT=Inf, lam=1.1, fixed=true,
+                                     level=5, seed=1),
+                                    (kp=2.0, D=0.03, Emin=0.02, sT=Inf, lam=1.2, fixed=true,
+                                     level=5, seed=1)]),
     # finest mesh (10 242 nodes) for the settings that differ between levels 3 and 4
     "fine" => (T=60.0, cases=[(kp=2.0, D=3e-3, Emin=0.02, sT=2.0, level=5, seed=1),
                               (kp=4.0, D=0.01, Emin=0.02, sT=2.0, level=5, seed=1),
@@ -52,14 +64,17 @@ contrast(φ) = (maximum(φ) - minimum(φ)) / (sum(φ) / length(φ))
 function run_case(g; T)
     X, tris = icosphere(g.level)
     m = HF.Mesh(X, tris)
+    lam = get(g, :lam, λ)
+    fixed = get(g, :fixed, false)          # constant volume lam³·V(ref): no osmosis, no rupture
     p0 = Params(kp=g.kp, D=g.D, Emin=g.Emin)
-    σ0 = stiffness(p0, paper_uniform_phi(p0, λ)) * (λ^2 - 1) / 2
+    σ0 = stiffness(p0, paper_uniform_phi(p0, lam)) * (lam^2 - 1) / 2
     p = Params(kp=g.kp, D=g.D, Emin=g.Emin, ST=g.sT * σ0)
-    o = Options(model=:paper, newton=:chord, adaptive=true, rtol=1e-3, atol=1e-4, dtmax=0.1)
-    φs = paper_uniform_phi(p, λ)
+    o = Options(model=:paper, volume_model=fixed ? :schedule : :auto, newton=:chord,
+                adaptive=true, rtol=1e-3, atol=1e-4, dtmax=0.1)
+    φs = paper_uniform_phi(p, lam)
     φ0 = φs .* (1 .+ 0.02 .* (rand(MersenneTwister(g.seed), nnodes(m)) .- 0.5))
-    st = SimState(m, λ .* X, φ0; opts=o, params=p,
-                  V0=λ^3 * HF.total_volume(SignedVolume(), m, m.X0))
+    st = SimState(m, lam .* X, φ0; opts=o, params=p,
+                  V0=lam^3 * HF.total_volume(SignedVolume(), m, m.X0))
     solve_equilibrium!(st, LinearFaces(paper_coefficients!(st.κ, st, st.ψ)), st.V0)
     V0 = st.V0
     sched = VolumeSchedule(st.V0)
@@ -72,11 +87,13 @@ function run_case(g; T)
     rtimes = Float64[]
     nr = 0
     φmid = NaN
+    φ5, x5 = Float64[], Float64[]            # state at T − 5 (has it settled?)
     wall = @elapsed try
         while st.t < T - 1e-12
             _, h = adaptive_step!(st, h, sched; tstop=T)
             st.paper.ruptures > nr && (nr = st.paper.ruptures; push!(rtimes, st.t))
             isnan(φmid) && st.t >= T / 2 && (φmid = maximum(st.ψ))
+            isempty(φ5) && st.t >= T - 5 && (φ5 = copy(st.ψ); x5 = copy(st.x))
             r = radii(st)
             rmaxrel = max(rmaxrel, maximum(r) / (sum(r) / length(r)))
             if st.t >= nextout - 1e-9
@@ -96,6 +113,9 @@ function run_case(g; T)
             rmax_mean=maximum(r) / (sum(r) / length(r)), rmaxrel=rmaxrel, Vrel=st.V0 / V0,
             ruptures=st.paper.ruptures, rupt_last=count(>(st.t - T / 6), rtimes),
             φmax_mid=φmid,
+            # change over the last 5 time units: relative in φ, absolute in x (NaN: failed early)
+            settle_φ=isempty(φ5) ? NaN : maximum(abs.(φ .- φ5)) / maximum(abs.(φ)),
+            settle_x=isempty(x5) ? NaN : maximum(abs.(st.x .- x5)),
             rupt_times=join((@sprintf("%.1f", t) for t in rtimes[max(1, end - 11):end]), ","),
             series=join(series, " ")))
 end

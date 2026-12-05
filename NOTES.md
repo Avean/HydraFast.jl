@@ -554,6 +554,17 @@ concentrated at one pole (polarity P = |Σ(φ − φmin)·n| / Σ(φ − φmin) 
   icosphere(3) are a coarse-mesh effect. Without the floor (the paper's E(φ)) the head balloons
   until the solver fails. Not explored: α, β, E0, Π, u, γ, V_reset, the start stretch, and the
   interpretations listed in CHANGES.md (rupture norm, Laplacian on S0, volume penalty).
+- Fixed stretch (`fixed`, `fixed_fine`): volume kept at λ³·V(ref) (`volume_model = :schedule`,
+  no osmosis, no rupture), D = 0.03 (resolved), t ≤ 60, κ chosen by β·φs = βκ·tr ε²(λ)/α.
+  β·φs ≈ 0.5: the uniform state is stable (the noise decays). β·φs ≈ 1–4 (λ = 1.1 and 1.2):
+  - Emin = 0 (the paper's E): blows up at t = 1–11 on levels 3 and 4 — a thin spike with φ up
+    to 10²–10⁴ grows out of the sphere until Newton fails;
+  - Emin = 0.02: a stationary head (no change from t ≈ 20 on), mesh-converged: λ = 1.1, κ = 9:
+    P = 0.74 / 0.73 / 0.72, φmax = 3.5 / 3.2 / 3.1, max r / mean r = 1.20 / 1.19 / 1.19 on levels
+    3 / 4 / 5; λ = 1.2, κ = 2: P = 0.75 / 0.74 / 0.74, max r / mean r = 1.34 / 1.33 / 1.32. Stronger
+    coupling (β·φs ≈ 4) gives a flatter head (P ≈ 0.5, max r / mean r ≈ 1.1).
+  So the stiffness floor is what saturates the head; in the osmotic runs it is the growing
+  volume (strain, and with it φ, rise everywhere) that evens the head out again.
 
 Speed (`bench/paper_bench.jl`, `bench/paper_results.md`; i7-9700K, 8 threads, BLAS 1 thread,
 fixed Δt = 0.02): chord Newton 4.9 / 13 / 40 ms per step at 642 / 2562 / 10 242 nodes, full
@@ -605,10 +616,11 @@ of the run panel still sends `:volume`, which has no effect on an osmotic paper 
   below the stress of the initial stretch (nondimensional 0.0043): which values were used for the
   manuscript's figures? Placeholders κ = 2, S_T = 0.12. Which norm is ‖ε‖ in the rupture
   criterion (now the largest absolute principal strain)? Should E(φ) have a floor (`Emin`)?
-  Without one the soft spot balloons until the solver fails. The scans ("Paper model: search
-  for stable constants") found no mesh-converged constants with a lasting head: should the
-  paper preset switch to a bounded set (e.g. Emin = 0.02, S_T = 2σ0, κ = 2, D = 3e-3, a head
-  with periodic ruptures on icosphere(3) only)?
+  Without one the soft spot balloons until the solver fails, with osmosis and also at a fixed
+  volume. The scans ("Paper model: search for stable constants") found a mesh-converged
+  stationary head only at a fixed stretch with a floor (Emin = 0.02); with osmosis the head is
+  transient on fine meshes. Should the paper preset switch to a bounded set (e.g. Emin = 0.02,
+  S_T = 2σ0, κ = 2, D = 3e-3, a head with periodic ruptures on icosphere(3) only)?
 - Mesh refinement of the paper (edge splitting) and of the collaborator's code (centroid
   splitting): implement, and which one?
 
