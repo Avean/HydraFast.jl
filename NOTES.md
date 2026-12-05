@@ -396,8 +396,24 @@ P > 0.4 over the last 10 time units. Scripts: `examples/head_formation/`; figure
    shrinks to an irregular strip (8 % of the area).
 7. The spot boundaries are ragged at the mesh scale: the model has no ψ diffusion, so nothing
    sets a smooth boundary or a length scale below the mechanical one.
+8. Large mesh, icosphere 5 (10 242 nodes; `big_mesh.jl`, `gui_recipe.jl`, figures
+   `head_big_R1/R2/R6.png`):
+   - density σ0 = 0.8, sawtooth amp 2 (grad 1): head from t ≈ 18 (icosphere 3: 14.5, 4: 16.5),
+     P 0.73, area 0.25, bulge +0.215; pumping off: P 0.85, area 0.12, bulge +0.19 — the same as
+     on icospheres 3 and 4; the boundary is smooth at this resolution.
+   - density σ0 = 1.6, constant V0 = 1.5·V (no pumping): head from t ≈ 25 (P 0.75, area 0.23,
+     bulge +0.175). The same through the viewer's setup path (`SimSetup` mesh "icosphere 5",
+     ψ "0.05 + 0.01*rand()", source density, σ0 = 1.6): head from t ≈ 27.
+   - legacy σ0 = 20: nothing with the sawtooth amp 8 (ψ ≈ 0.008), nor at constant 3·V (ψ 0.014)
+     or 6·V (ψ 0.078). At constant 10·V a head forms, first along the icosahedral network of
+     the larger faces, one spot by t ≈ 20: P 0.68, area 0.28, mean radius 1.9, bulge +0.50 —
+     the shell is stretched 1.9× in length. The legacy σ0 equivalent to density σ0 = 0.8 / 1.6
+     on this mesh is 1304 / 2608 (mean A0 = 6.13e-4), but the legacy source also weights the
+     face-area variation of the icosphere (max/min 1.3).
 
-Cost: icosphere 3, T = 50 (2500 Euler steps): 3–8 s per run; icosphere 4: 30–45 s.
+Cost: icosphere 3, T = 50 (2500 Euler steps): 3–8 s per run; icosphere 4: 30–45 s;
+icosphere 5 (1 thread each, 6 runs in parallel): 75–114 ms per step while a pattern forms,
+24.5 ms when nothing changes; the viewer-path run alone 50 ms per step (T = 40 in 101 s).
 
 ## Needs manual check on the user's PC
 
@@ -413,6 +429,9 @@ Cost: icosphere 3, T = 50 (2500 Euler steps): 3–8 s per run; icosphere 4: 30�
   fits the screen (window 1700×950 at 100 % scaling).
 - Spherical shape toggle by hand (run panel "shape → spherical"): switching on and off while a
   run goes, and how the ψ pattern looks on the sphere.
+- Head on the large mesh in the viewer: setup panel mesh "icosphere 5", ψ formula
+  `0.05 + 0.01*rand()`, ψ source "density", σ0 = 1.6, "Start new run"; one head should appear
+  around t ≈ 25–30 (headless through the same setup path: t ≈ 27).
 
 ## Open questions for the user
 

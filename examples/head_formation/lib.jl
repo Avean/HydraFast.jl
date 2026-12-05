@@ -6,7 +6,10 @@
 #   threshold.jl          amplitude threshold, and constant V0 at larger rest volumes
 #   seeds_persistence.jl  seed dependence of the head direction; pumping switched off afterwards
 #   noise_and_mesh.jl     formation time vs noise amplitude; mesh template on IC_Even81
-#   render.jl             snapshot strip + P(t) and V0(t) as PNG (GLMakie, --project=examples)
+#   big_mesh.jl           one run on icosphere 5 (10 242 nodes), saved to out/head_formation
+#   gui_recipe.jl         the viewer's setup path (SimSetup → build_state) on icosphere 5
+#   render.jl             snapshot strip + P(t) and V0(t) as PNG (GLMakie, --project=examples),
+#                         for a case (runs it) or for a saved run
 using HydraFast, LinearAlgebra, Printf, Random, Statistics
 
 const HF = HydraFast
